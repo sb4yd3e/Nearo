@@ -1,0 +1,16 @@
+{
+  "id": "./",
+  "name": "Nearo — ส่งไฟล์ตรงถึงกัน",
+  "short_name": "Nearo",
+  "description": "ส่งไฟล์ระหว่างอุปกรณ์แบบ peer-to-peer",
+  "start_url": "./",
+  "scope": "./",
+  "lang": "th",
+  "display": "standalone",
+  "background_color": "#f7f8f6",
+  "theme_color": "#f7f8f6",
+  "categories": ["utilities", "productivity"],
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

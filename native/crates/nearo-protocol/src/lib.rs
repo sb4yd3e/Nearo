@@ -1,0 +1,24 @@
+//! Versioned control protocol and integrity primitives shared by every Nearo transport.
+
+mod hashing;
+mod manifest;
+mod signaling;
+mod wire;
+
+pub use hashing::{IntegrityError, VerificationReport, build_file_manifest, verify_file};
+pub use manifest::{
+    CHUNK_SIZE_DEFAULT, ChunkDigest, DeviceDescriptor, FileManifest, ManifestError,
+    TransferManifest,
+};
+pub use signaling::{
+    PairingBundle, PairingCandidate, PairingError, SignalingMethod, decode_pairing_payload,
+    encode_pairing_payload,
+};
+pub use wire::{
+    CancelReason, CapabilitySet, ChunkHeader, ControlMessage, MAX_CONTROL_FRAME_BYTES,
+    ProtocolError, TransferDecision, TransferRoute, VerificationResult, decode_control,
+    encode_control,
+};
+
+/// Increment when an incompatible control-frame or manifest change is introduced.
+pub const PROTOCOL_VERSION: u16 = 1;
