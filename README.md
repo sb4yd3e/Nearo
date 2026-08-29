@@ -2,7 +2,7 @@
 
 Nearo คือแอปส่งไฟล์แบบ peer-to-peer สำหรับ macOS, Windows, iOS และ Android ออกแบบให้ส่งตรงระหว่างอุปกรณ์ รวดเร็ว น้ำหนักเบา ปลอดภัย และใช้งานได้โดยไม่ต้องอัปโหลดไฟล์ขึ้นเซิร์ฟเวอร์
 
-> สถานะปัจจุบัน: มี production-safe UI shell และ Rust networking foundation แล้ว แต่ยังไม่มี desktop/mobile shell และ transfer engine ที่พร้อมแจกจ่ายให้ผู้ใช้จริง ดูรายการที่ยังต้องทำใน [Production readiness](docs/PRODUCTION_READINESS.md)
+> สถานะปัจจุบัน: มี Tauri desktop/Android alpha shell, production-safe UI และ Rust networking foundation แล้ว แต่ transfer engine ยังไม่พร้อมใช้งานจริง ตัวติดตั้ง alpha จึงแสดงสถานะปิดการส่งไฟล์อย่างตรงไปตรงมา ดูรายการที่ยังต้องทำใน [Production readiness](docs/PRODUCTION_READINESS.md)
 
 ## แนวคิดหลัก
 
@@ -70,6 +70,8 @@ LAN QUIC ─ P2P Wi-Fi ─ ICE/WebRTC ─ optional relay
 ├── app.js                     # Native bridge consumer และ UI state
 ├── styles.css                 # Flat minimal interface
 ├── sw.js                      # Same-origin UI asset cache
+├── package.json               # UI build และ Tauri CLI
+├── src-tauri/                 # macOS, Windows และ Android app shell
 ├── ARCHITECTURE.md            # Product และ technical architecture
 ├── docs/
 │   ├── HYBRID_TRANSPORT_PLAN.md
@@ -107,6 +109,19 @@ cargo test --workspace
 ```
 
 ชุดทดสอบครอบคลุม hashing, damaged chunk detection, path validation, wire framing, pairing expiry, route selection, state transitions และ pinned QUIC loopback
+
+## Build alpha packages
+
+```bash
+# macOS Apple Silicon (.app + .dmg)
+npm ci
+npx tauri build --bundles app,dmg
+
+# Android ARM64 debug APK
+npx tauri android build --debug --apk --target aarch64 --ci
+```
+
+Windows NSIS installer และ macOS Intel build ถูกสร้างบน GitHub Actions เมื่อ push tag ที่ขึ้นต้นด้วย `v` ดู workflow ที่ `.github/workflows/release.yml`
 
 ## Native bridge
 
