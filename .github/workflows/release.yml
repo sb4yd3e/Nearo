@@ -13,8 +13,8 @@ jobs:
     name: Quality checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -46,8 +46,8 @@ jobs:
             args: --target x86_64-pc-windows-msvc --bundles nsis
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -68,12 +68,12 @@ jobs:
     needs: quality
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
@@ -86,9 +86,13 @@ jobs:
       - run: npm ci
       - run: npx tauri android build --debug --apk --target aarch64 --ci
       - name: Prepare APK
+        id: apk
         shell: bash
-        run: cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk Nearo_0.1.0-alpha.1_android-arm64-debug.apk
+        run: |
+          asset="Nearo_${GITHUB_REF_NAME#v}_android-arm64-debug.apk"
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Upload APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" Nearo_0.1.0-alpha.1_android-arm64-debug.apk --clobber
+        run: gh release upload "${GITHUB_REF_NAME}" "${{ steps.apk.outputs.asset }}" --clobber
