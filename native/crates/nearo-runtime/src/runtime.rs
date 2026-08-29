@@ -77,6 +77,9 @@ struct PendingOffer {
 /// The mutable slice of state that is not already owned by a store.
 #[derive(Default)]
 struct StateModel {
+    /// Set when the mDNS daemon could not start. Transfers still work through
+    /// pairing, which carries the peer's addresses.
+    discovery_unavailable: bool,
     pairing: Option<PairingState>,
     discovered: Vec<DiscoveredPeer>,
     incoming: Option<IncomingOffer>,
@@ -103,7 +106,8 @@ pub struct NearoRuntime {
     shared: Arc<Shared>,
     picker: Arc<dyn FilePicker>,
     listener: Arc<QuicListener>,
-    presence: LanPresence,
+    /// Absent when this network offers no usable multicast; see `StateModel`.
+    presence: Option<LanPresence>,
     port: u16,
     certificate_der: Vec<u8>,
     accept_loop: JoinHandle<()>,
@@ -154,10 +158,16 @@ impl NearoRuntime {
         });
 
         let presence_shared = Arc::clone(&shared);
+        // Discovery is a convenience: a pairing bundle already carries the peer's
+        // addresses, so a network without multicast must not fail the app closed.
         let presence = LanPresence::start(Arc::new(move |peers: Vec<DiscoveredPeer>| {
             lock(&presence_shared.model).discovered = peers;
             presence_shared.publish();
-        }))?;
+        }))
+        .ok();
+        if presence.is_none() {
+            lock(&shared.model).discovery_unavailable = true;
+        }
 
         let accept_shared = Arc::clone(&shared);
         let accept_listener = Arc::clone(&listener);
@@ -192,15 +202,18 @@ impl NearoRuntime {
     }
 
     fn apply_presence(&self) {
+        let Some(presence) = self.presence.as_ref() else {
+            return;
+        };
         let settings = lock(&self.shared.settings).clone();
         if settings.discoverable {
-            self.presence.advertise(
+            presence.advertise(
                 discovery_id(&self.shared.identity.public_key_hex()),
                 settings.name,
                 self.port,
             );
         } else {
-            self.presence.stop_advertising();
+            presence.stop_advertising();
         }
     }
 
@@ -271,7 +284,14 @@ impl Shared {
         NearoState {
             runtime: RuntimeState {
                 ready: true,
-                status: Some("ready".to_owned()),
+                status: Some(
+                    if model.discovery_unavailable {
+                        "ready-without-discovery"
+                    } else {
+                        "ready"
+                    }
+                    .to_owned(),
+                ),
                 error: None,
                 platform: self.platform,
                 version: Some(self.version.clone()),
@@ -615,8 +635,10 @@ impl NearoBridge for NearoRuntime {
 
     async fn refresh_peers(&self) -> Result<(), BridgeError> {
         self.apply_presence();
-        let peers = self.presence.peers();
-        lock(&self.shared.model).discovered = peers;
+        if let Some(presence) = self.presence.as_ref() {
+            let peers = presence.peers();
+            lock(&self.shared.model).discovered = peers;
+        }
         self.shared.publish();
         Ok(())
     }

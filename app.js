@@ -28,6 +28,8 @@ let scannerFrame = null;
 let selectedFiles = [];
 let state = null;
 let activeOfferId = null;
+let currentMode = 'send';
+let pairingRequestedAt = 0;
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>'"]/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[character]);
@@ -227,9 +229,20 @@ function render() {
   renderPairing();
   renderIncomingOffer();
   renderTransfer();
+  ensurePairingMaterial();
+}
+
+// The native runtime consumes its pairing window once a device is confirmed, so
+// the receive tab has to ask for fresh material instead of waiting forever.
+function ensurePairingMaterial() {
+  if (currentMode !== 'receive' || !state?.runtime.ready || state.pairing) return;
+  if (Date.now() - pairingRequestedAt < 5000) return;
+  pairingRequestedAt = Date.now();
+  bridgeCall('refreshPairing').then(refreshState).catch(showError);
 }
 
 function setMode(mode, syncUrl = true) {
+  currentMode = mode;
   $$('[data-mode]').forEach((button) => {
     const active = button.dataset.mode === mode;
     button.classList.toggle('active', active);
@@ -244,7 +257,7 @@ function setMode(mode, syncUrl = true) {
     else url.searchParams.delete('mode');
     window.history.replaceState(null, '', url);
   }
-  if (mode === 'receive' && state?.runtime.ready && !state.pairing) bridgeCall('refreshPairing').then(refreshState).catch(showError);
+  ensurePairingMaterial();
 }
 
 $$('[data-mode]').forEach((button, index, tabs) => {
