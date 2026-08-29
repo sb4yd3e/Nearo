@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use nearo_protocol::{
-    ChunkHeader, ControlMessage, DeviceIdentity, TransferManifest, TransferRoute,
+    ChunkHeader, ControlMessage, DeviceDescriptor, DeviceIdentity, TransferManifest, TransferRoute,
     build_file_manifest,
 };
 use nearo_transport::{
@@ -65,6 +65,8 @@ struct Fixture {
     destination: tempfile::TempDir,
     manifest: TransferManifest,
     sender_key: String,
+    receiver: DeviceDescriptor,
+    receiver_key: String,
     bytes: Vec<u8>,
 }
 
@@ -78,19 +80,31 @@ fn fixture() -> Fixture {
     let identity = DeviceIdentity::generate().expect("device identity");
     let manifest = TransferManifest::new(&identity, "Sender", 1_700_000_000_000, vec![file])
         .expect("transfer manifest");
+    let receiver_identity = DeviceIdentity::generate().expect("receiver identity");
 
     Fixture {
         source_root: source.path().to_path_buf(),
         _source: source,
         destination: tempfile::tempdir().expect("destination directory"),
         sender_key: identity.public_key_hex(),
+        receiver_key: receiver_identity.public_key_hex(),
+        receiver: receiver_identity.descriptor("Receiver"),
         manifest,
         bytes,
     }
 }
 
-fn accept_everything(manifest: &TransferManifest) -> Option<Vec<Uuid>> {
+/// Resolves every manifest file id to the single fixture file.
+fn source_lookup(root: PathBuf, relative_path: String) -> impl Fn(Uuid) -> Option<PathBuf> {
+    move |_| Some(root.join(&relative_path))
+}
+
+async fn accept_everything(manifest: &TransferManifest) -> Option<Vec<Uuid>> {
     Some(manifest.files.iter().map(|file| file.id).collect())
+}
+
+fn trusts(key: String) -> impl Fn(&DeviceDescriptor) -> bool {
+    move |device| device.identity_key == key
 }
 
 #[tokio::test]
@@ -100,14 +114,16 @@ async fn transfers_and_verifies_a_multi_megabyte_file() {
     let listener = Arc::clone(&loopback.listener);
     let destination = fixture.destination.path().to_path_buf();
     let sender_key = fixture.sender_key.clone();
+    let receiver = fixture.receiver.clone();
 
     let receiving = tokio::spawn(async move {
         let mut peer = listener.accept().await.expect("accepted connection");
         let mut committed = 0_u64;
         let published = receive_transfer(
             &mut peer,
+            &receiver,
             &destination,
-            &sender_key,
+            trusts(sender_key),
             accept_everything,
             &mut |bytes| committed = bytes,
         )
@@ -120,7 +136,11 @@ async fn transfers_and_verifies_a_multi_megabyte_file() {
     let sending = send_transfer(
         &mut peer,
         &fixture.manifest,
-        &fixture.source_root,
+        &fixture.receiver_key,
+        source_lookup(
+            fixture.source_root.clone(),
+            fixture.manifest.files[0].relative_path.clone(),
+        ),
         &mut |bytes| sent = bytes,
     )
     .await;
@@ -156,13 +176,15 @@ async fn resumes_after_the_first_connection_drops() {
     let listener = Arc::clone(&first.listener);
     let first_destination = destination.clone();
     let first_key = sender_key.clone();
+    let first_receiver_device = fixture.receiver.clone();
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
     let first_receiver = tokio::spawn(async move {
         let mut peer = listener.accept().await.expect("accepted connection");
         receive_transfer(
             &mut peer,
+            &first_receiver_device,
             &first_destination,
-            &first_key,
+            trusts(first_key),
             accept_everything,
             &mut |bytes| {
                 if bytes > 0 {
@@ -194,12 +216,14 @@ async fn resumes_after_the_first_connection_drops() {
     let second = loopback();
     let listener = Arc::clone(&second.listener);
     let resumed_destination = destination.clone();
+    let resumed_receiver = fixture.receiver.clone();
     let receiving = tokio::spawn(async move {
         let mut peer = listener.accept().await.expect("accepted connection");
         receive_transfer(
             &mut peer,
+            &resumed_receiver,
             &resumed_destination,
-            &sender_key,
+            trusts(sender_key),
             accept_everything,
             &mut |_| {},
         )
@@ -209,9 +233,16 @@ async fn resumes_after_the_first_connection_drops() {
 
     let mut peer = dial(&second).await;
     let mut resent = 0_u64;
-    send_transfer(&mut peer, &manifest, &fixture.source_root, &mut |bytes| {
-        resent = bytes
-    })
+    send_transfer(
+        &mut peer,
+        &manifest,
+        &fixture.receiver_key,
+        source_lookup(
+            fixture.source_root.clone(),
+            manifest.files[0].relative_path.clone(),
+        ),
+        &mut |bytes| resent = bytes,
+    )
     .await
     .expect("resumed send");
 

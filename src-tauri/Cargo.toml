@@ -18,6 +18,15 @@ nearo-bridge = { path = "../native/crates/nearo-bridge" }
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2.11.5", features = [] }
 
+# Desktop only. Phase 2 wires the transfer engine into the mobile shells; until
+# then Android and iOS keep the fail-closed command surface and none of the
+# networking crates enter their cross-compiled dependency graph.
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+async-trait = "0.1"
+nearo-runtime = { path = "../native/crates/nearo-runtime" }
+tauri-plugin-dialog = "2.7.2"
+tokio = { version = "1", features = ["sync"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 

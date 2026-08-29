@@ -62,6 +62,13 @@ function validQrDataUrl(value) {
   return typeof value === 'string' && value.length <= 1_500_000 && /^data:image\/(?:png|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(value);
 }
 
+const PAIRING_PREFIX = 'nearo://pair/v1/';
+const MAX_PAIRING_PAYLOAD = 131_072;
+
+function validPairingPayload(value) {
+  return typeof value === 'string' && value.length <= MAX_PAIRING_PAYLOAD && value.startsWith(PAIRING_PREFIX) && !/\s/.test(value);
+}
+
 function normalizeState(raw) {
   if (!raw || typeof raw !== 'object') throw new Error('Native runtime returned an invalid state');
   const runtime = raw.runtime && typeof raw.runtime === 'object' ? raw.runtime : {};
@@ -71,7 +78,7 @@ function normalizeState(raw) {
     runtime: { ready: runtime.ready === true, status: safeText(runtime.status, 64), error: safeText(runtime.error, 512), platform: safeText(runtime.platform, 64), version: safeText(runtime.version, 64) },
     device: { id: safeText(device.id, 128), name: safeText(device.name, 256), discoverable: device.discoverable === true, requireAcceptance: device.requireAcceptance !== false },
     peers: Array.isArray(raw.peers) ? raw.peers.slice(0, 256).map(normalizePeer).filter(Boolean) : [],
-    pairing: pairing ? { code: safeText(pairing.code, 32), expiresAt: Number(pairing.expiresAt), qrDataUrl: validQrDataUrl(pairing.qrDataUrl) ? pairing.qrDataUrl : '' } : null,
+    pairing: pairing ? { code: safeText(pairing.code, 32), expiresAt: Number(pairing.expiresAt), qrDataUrl: validQrDataUrl(pairing.qrDataUrl) ? pairing.qrDataUrl : '', payload: validPairingPayload(pairing.payload) ? pairing.payload : '' } : null,
     incomingOffers: Array.isArray(raw.incomingOffers) ? raw.incomingOffers.slice(0, 20) : [],
     transfer: raw.transfer && typeof raw.transfer === 'object' ? raw.transfer : null
   };
@@ -148,7 +155,7 @@ function renderPeers() {
 
 function renderPairing() {
   const pairing = state?.pairing;
-  const hasPairing = Boolean(pairing && (pairing.qrDataUrl || pairing.code) && Number.isFinite(pairing.expiresAt) && pairing.expiresAt > Date.now());
+  const hasPairing = Boolean(pairing && (pairing.qrDataUrl || pairing.payload) && Number.isFinite(pairing.expiresAt) && pairing.expiresAt > Date.now());
   $('#pairingLoading').hidden = hasPairing;
   $('#pairingCard').hidden = !hasPairing;
   if (!hasPairing) {
@@ -161,7 +168,7 @@ function renderPairing() {
   else qr.removeAttribute('src');
   $('#pairingCode').textContent = pairing.code;
   $('#pairingCode').hidden = !pairing.code;
-  $('#copyCodeButton').hidden = !pairing.code;
+  $('#copyCodeButton').hidden = !pairing.payload;
   updatePairingTimer();
 }
 
@@ -389,25 +396,29 @@ async function startQrScanner() {
 }
 
 function showPairDialog() {
-  openModal(`<div class="modal-heading"><h2 id="modalTitle">เชื่อมต่ออุปกรณ์</h2><p>สแกน QR ของเครื่องผู้รับ หรือใส่รหัสจับคู่</p></div><div class="scan-area"><video id="cameraPreview" class="camera-preview" playsinline muted tabindex="0"></video><button class="secondary-button" id="startScanner" type="button">${icons.camera} เปิดกล้องสแกน QR</button><p class="scan-status" id="scanStatus" aria-live="polite">Nearo จะขอสิทธิ์กล้องเมื่อกดปุ่มเท่านั้น</p></div><div class="divider">หรือใส่รหัส</div><form class="manual-form" id="manualPairForm"><input class="field-input" id="remoteCode" name="pairing-code" maxlength="32" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="เช่น A1B2C3…" aria-label="รหัสจับคู่" /><button class="primary-button" type="submit">เชื่อมต่อ</button></form>`);
+  openModal(`<div class="modal-heading"><h2 id="modalTitle">เชื่อมต่ออุปกรณ์</h2><p>สแกน QR ของเครื่องผู้รับ หรือวางลิงก์จับคู่ที่คัดลอกมา</p></div><div class="scan-area"><video id="cameraPreview" class="camera-preview" playsinline muted tabindex="0"></video><button class="secondary-button" id="startScanner" type="button">${icons.camera} เปิดกล้องสแกน QR</button><p class="scan-status" id="scanStatus" aria-live="polite">Nearo จะขอสิทธิ์กล้องเมื่อกดปุ่มเท่านั้น</p></div><div class="divider">หรือวางลิงก์จับคู่</div><form class="manual-form" id="manualPairForm"><input class="field-input" id="remoteCode" name="pairing-code" maxlength="131072" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="วางลิงก์ nearo://pair/v1/…" aria-label="ลิงก์จับคู่" /><button class="primary-button" type="submit">เชื่อมต่อ</button></form>`);
   $('#startScanner').addEventListener('click', startQrScanner);
   $('#manualPairForm').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const code = $('#remoteCode').value.trim().toUpperCase();
-    if (!/^[A-Z0-9_-]{6,32}$/.test(code)) { showToast('ตรวจรหัสแล้วลองอีกครั้ง'); $('#remoteCode').focus(); return; }
+    // A pairing link is base64url and case sensitive; only the short code is uppercased.
+    const entered = $('#remoteCode').value.trim();
+    const request = validPairingPayload(entered)
+      ? { payload: entered }
+      : /^[A-Z0-9_-]{6,32}$/.test(entered.toUpperCase()) ? { code: entered.toUpperCase() } : null;
+    if (!request) { showToast('ลิงก์จับคู่ไม่ถูกต้อง'); $('#remoteCode').focus(); return; }
     const submit = event.submitter;
     submit.disabled = true;
-    try { await pairWith({ code }); }
+    try { await pairWith(request); }
     catch (error) { submit.disabled = false; showError(error); }
   });
 }
 
 $('#pairDeviceButton').addEventListener('click', showPairDialog);
 $('#copyCodeButton').addEventListener('click', async () => {
-  const code = state?.pairing?.code;
-  if (!code) return;
-  try { await navigator.clipboard.writeText(code); showToast('คัดลอกรหัสแล้ว'); }
-  catch { showToast('คัดลอกไม่สำเร็จ กรุณาเลือกรหัสด้วยตนเอง'); }
+  const payload = state?.pairing?.payload;
+  if (!payload) return;
+  try { await navigator.clipboard.writeText(payload); showToast('คัดลอกลิงก์จับคู่แล้ว'); }
+  catch { showToast('คัดลอกไม่สำเร็จ กรุณาสแกน QR แทน'); }
 });
 
 function showSettings() {

@@ -9,6 +9,7 @@ rust-version.workspace = true
 async-trait.workspace = true
 blake3.workspace = true
 hex.workspace = true
+if-addrs.workspace = true
 mdns-sd.workspace = true
 nearo-core = { path = "../nearo-core" }
 nearo-protocol = { path = "../nearo-protocol" }

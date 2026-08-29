@@ -4,6 +4,7 @@ mod adapter;
 mod discovery;
 mod framing;
 mod orchestrator;
+mod presence;
 mod quic;
 mod transfer;
 
@@ -17,5 +18,6 @@ pub use framing::{
     write_control,
 };
 pub use orchestrator::{HybridConnector, HybridConnectorError};
+pub use presence::{DiscoveredPeer, LanPresence, PeerListener, local_addresses};
 pub use quic::{QuicDirectAdapter, QuicIdentity, QuicListener};
 pub use transfer::{TransferError, receive_transfer, send_transfer};

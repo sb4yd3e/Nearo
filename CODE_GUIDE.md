@@ -32,6 +32,7 @@ is [`docs/NATIVE_BRIDGE.md`](docs/NATIVE_BRIDGE.md).
 | `nearo-core` | Route planning, transfer state machine, disk-backed receiver |
 | `nearo-transport` | mDNS discovery, framing, pinned QUIC, route orchestration, transfer session |
 | `nearo-bridge` | Serializable state/command boundary shared by every platform shell |
+| `nearo-runtime` | Desktop implementation of that boundary: identity, trust, pairing, presence, transfers |
 
 Key modules:
 
@@ -45,11 +46,18 @@ Key modules:
 - `nearo-transport/src/transfer.rs` — `send_transfer` / `receive_transfer` session driver
 - `nearo-transport/src/quic.rs` — certificate-pinned QUIC listener and dial adapter
 - `nearo-transport/src/orchestrator.rs` — concurrent probing, staggered racing, relay fallback
+- `nearo-transport/src/presence.rs` — background mDNS advertise/browse thread
+- `nearo-runtime/src/runtime.rs` — the `NearoBridge` implementation and transfer orchestration
+- `nearo-runtime/src/store.rs` — settings and the trusted-peer store
+- `nearo-runtime/src/pairing.rs` — signed bundle, QR image, verification code
 
 ## App shell — `src-tauri/`
 
-- `src/lib.rs` — Tauri command surface. Currently fail-closed: it reports an unavailable
-  runtime instead of exposing an unaudited transfer path.
+- `src/lib.rs` — Tauri command surface. Forwards to a `NearoBridge`; falls back to a
+  fail-closed state on mobile or when the runtime cannot start.
+- `src/desktop.rs` — starts `nearo-runtime`, supplies the native file picker, and
+  republishes state snapshots as `nearo://state` events. `NEARO_DATA_DIR` and
+  `NEARO_DOWNLOAD_DIR` override the directories, so two instances can run side by side.
 - `tauri.conf.json` — product name, version, window, CSP, bundle targets
 - `capabilities/default.json` — Tauri permission set
 - `gen/android/` — generated Android project
@@ -58,6 +66,8 @@ Key modules:
 
 - Unit tests live beside their modules (`#[cfg(test)]`)
 - `native/crates/nearo-transport/tests/quic_transfer.rs` — end-to-end QUIC transfer and resume
+- `native/crates/nearo-runtime/tests/lan_transfer.rs` — two full runtimes pairing and
+  transferring through the bridge; `-- --ignored` adds a real mDNS discovery check
 
 ## Build and release
 

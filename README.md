@@ -2,7 +2,7 @@
 
 Nearo คือแอปส่งไฟล์แบบ peer-to-peer สำหรับ macOS, Windows, iOS และ Android ออกแบบให้ส่งตรงระหว่างอุปกรณ์ รวดเร็ว น้ำหนักเบา ปลอดภัย และใช้งานได้โดยไม่ต้องอัปโหลดไฟล์ขึ้นเซิร์ฟเวอร์
 
-> สถานะปัจจุบัน: มี Tauri desktop/Android alpha shell, production-safe UI และ Rust networking foundation แล้ว แต่ transfer engine ยังไม่พร้อมใช้งานจริง ตัวติดตั้ง alpha จึงแสดงสถานะปิดการส่งไฟล์อย่างตรงไปตรงมา ดูรายการที่ยังต้องทำใน [Production readiness](docs/PRODUCTION_READINESS.md)
+> สถานะปัจจุบัน: macOS และ Windows รัน transfer engine จริงแล้ว (จับคู่ด้วย QR/ลิงก์, mDNS, QUIC แบบ pin certificate, ตรวจ SHA-256 ก่อนบันทึก) ส่วน Android/iOS ยังปิดการส่งไฟล์ไว้จนกว่า mobile shell จะเสร็จ ยังไม่ได้ทดสอบข้ามเครื่องจริงและยังไม่มี code signing/notarization ดูรายการที่ยังต้องทำใน [Production readiness](docs/PRODUCTION_READINESS.md)
 
 ## แนวคิดหลัก
 
@@ -38,6 +38,8 @@ LAN QUIC ─ P2P Wi-Fi ─ ICE/WebRTC ─ optional relay
 - Persistent Ed25519 device identity พร้อม signed pairing bundle และ signed transfer manifest
 - Disk-backed receiver: `.part`, committed-chunk bitmap ที่ resume ได้ และ atomic rename หลัง SHA-256 ตรง
 - Transfer session ส่ง/รับ chunk จริงบน QUIC พร้อม resume (ทดสอบ end-to-end บน loopback)
+- Desktop runtime จริง: persistent device + QUIC identity, trusted-peer store, pairing window ใช้ได้ครั้งเดียว, mDNS presence, ถามก่อนรับ, ยกเลิกได้
+- Tauri command + `nearo://state` event ต่อกับ runtime นั้น พร้อม native file picker
 - Typed Rust bridge contract สำหรับ platform shell
 - UI ส่ง/รับแบบ flat minimal รองรับ QR scanner และ manual pairing
 - UI fail closed: ไม่มีอุปกรณ์, token, progress, speed หรือผลสำเร็จจำลอง

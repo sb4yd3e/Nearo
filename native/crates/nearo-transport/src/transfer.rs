@@ -26,14 +26,19 @@ use crate::{
     ConnectedPeer, FramingError, read_chunk_payload, read_control, write_chunk, write_control,
 };
 
-/// Sends `manifest`, reading file bytes from `source_root`.
+/// Sends `manifest`, resolving each file's bytes through `source_path`.
 ///
+/// `expected_peer_key` is the receiver's Ed25519 public key as recorded during
+/// pairing; the transfer aborts before the offer if the peer announces another.
+/// `source_path` maps a manifest file id to its location on disk, so callers can
+/// send files that do not share a parent directory.
 /// `progress` receives the running total of bytes handed to the transport.
 /// The returned future resolves only after the receiver reports verification.
 pub async fn send_transfer(
     peer: &mut ConnectedPeer,
     manifest: &TransferManifest,
-    source_root: &Path,
+    expected_peer_key: &str,
+    source_path: impl Fn(Uuid) -> Option<PathBuf>,
     progress: &mut impl FnMut(u64),
 ) -> Result<(), TransferError> {
     manifest.validate()?;
@@ -43,7 +48,12 @@ pub async fn send_transfer(
         &hello(manifest.sender.clone(), peer.metadata.route),
     )
     .await?;
-    expect_hello(read_control(&mut peer.reader).await?)?;
+    let remote = expect_hello(read_control(&mut peer.reader).await?)?;
+    // The QUIC certificate is already pinned to this peer; this also binds the
+    // transfer to the device key the user actually paired with.
+    if remote.identity_key != expected_peer_key {
+        return Err(TransferError::UntrustedSender);
+    }
 
     write_control(&mut peer.writer, &ControlMessage::Offer(manifest.clone())).await?;
 
@@ -84,7 +94,8 @@ pub async fn send_transfer(
             .get(chunk_index as usize)
             .ok_or(TransferError::UnknownChunk)?;
 
-        let mut source = File::open(source_root.join(&file.relative_path)).await?;
+        let path = source_path(file_id).ok_or(TransferError::UnknownFile)?;
+        let mut source = File::open(path).await?;
         source.seek(std::io::SeekFrom::Start(chunk.offset)).await?;
         let mut bytes = vec![0_u8; chunk.length as usize];
         source.read_exact(&mut bytes).await?;
@@ -133,18 +144,26 @@ pub async fn send_transfer(
 
 /// Receives one offered transfer into `destination_root`.
 ///
-/// `trusted_sender_key` must be the Ed25519 public key confirmed during pairing;
-/// a manifest signed by any other key is rejected before a byte is written.
-/// `accept` returns the file ids to receive, or `None` to decline the offer.
+/// `is_trusted` decides whether the offering device was paired with this one; a
+/// manifest signed by any other key is declined before a byte is written.
+/// `decide` then asks the user, returning the file ids to receive or `None` to
+/// decline. It is awaited, so it may block on a real prompt.
 pub async fn receive_transfer(
     peer: &mut ConnectedPeer,
+    local_device: &DeviceDescriptor,
     destination_root: &Path,
-    trusted_sender_key: &str,
-    accept: impl FnOnce(&TransferManifest) -> Option<Vec<Uuid>>,
+    is_trusted: impl Fn(&DeviceDescriptor) -> bool,
+    decide: impl AsyncFnOnce(&TransferManifest) -> Option<Vec<Uuid>>,
     progress: &mut impl FnMut(u64),
 ) -> Result<Vec<PathBuf>, TransferError> {
-    let remote = expect_hello(read_control(&mut peer.reader).await?)?;
-    write_control(&mut peer.writer, &hello(remote, peer.metadata.route)).await?;
+    expect_hello(read_control(&mut peer.reader).await?)?;
+    // Announce this device, never echo the peer's own descriptor back: the
+    // sender authenticates the responder against the key it paired with.
+    write_control(
+        &mut peer.writer,
+        &hello(local_device.clone(), peer.metadata.route),
+    )
+    .await?;
 
     let manifest = match read_control(&mut peer.reader).await? {
         ControlMessage::Offer(manifest) => manifest,
@@ -153,13 +172,13 @@ pub async fn receive_transfer(
     };
     // Proves the manifest was signed by the key it advertises...
     manifest.validate()?;
-    // ...and that the key is the one this device already trusts.
-    if manifest.sender.identity_key != trusted_sender_key {
+    // ...and that the key belongs to a device this one has paired with.
+    if !is_trusted(&manifest.sender) {
         decline(peer, manifest.session_id).await?;
         return Err(TransferError::UntrustedSender);
     }
 
-    let Some(accepted_file_ids) = accept(&manifest) else {
+    let Some(accepted_file_ids) = decide(&manifest).await else {
         decline(peer, manifest.session_id).await?;
         return Err(TransferError::Declined);
     };

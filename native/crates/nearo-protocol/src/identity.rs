@@ -78,7 +78,7 @@ impl DeviceIdentity {
             fs::create_dir_all(parent)?;
         }
         let contents = format!("{}:{}", self.id, hex::encode(self.signing_key.to_bytes()));
-        write_private_file(path, contents.as_bytes())?;
+        store_secret_file(path, contents.as_bytes())?;
         Ok(())
     }
 
@@ -152,8 +152,12 @@ fn decode_fixed<const N: usize>(value: &str) -> Result<[u8; N], ()> {
     <[u8; N]>::try_from(bytes.as_slice()).map_err(|_| ())
 }
 
+/// Writes `contents` to `path` with owner-only permissions on Unix.
+///
+/// Used for anything that must never be world-readable: the device key and the
+/// QUIC private key. A release build should move these into platform key storage.
 #[cfg(unix)]
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+pub fn store_secret_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -167,8 +171,9 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error
     file.sync_all()
 }
 
+/// Writes `contents` to `path` with owner-only permissions on Unix.
 #[cfg(not(unix))]
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
+pub fn store_secret_file(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
     // ponytail: Windows relies on the per-user app-data ACL here; a release build
     // must move this secret into DPAPI/Credential Manager.
     fs::write(path, contents)

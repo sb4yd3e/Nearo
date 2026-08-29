@@ -61,10 +61,13 @@ pub struct PeerState {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingState {
+    /// Short code both users can read aloud to confirm they paired the right device.
     pub code: Option<String>,
     /// Unix time in milliseconds.
     pub expires_at: u64,
     pub qr_data_url: Option<String>,
+    /// The `nearo://pair/v1/...` payload the QR encodes, for copy and paste.
+    pub payload: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -184,6 +187,9 @@ pub enum BridgeError {
     InvalidInput(&'static str),
     #[error("operation failed")]
     OperationFailed,
+    /// A user-facing message. Never build one from a path, key, or raw payload.
+    #[error("{0}")]
+    Failed(String),
 }
 
 pub fn validate_opaque_id(value: &str) -> Result<(), BridgeError> {

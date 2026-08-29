@@ -3,6 +3,7 @@ members = [
   "crates/nearo-bridge",
   "crates/nearo-core",
   "crates/nearo-protocol",
+  "crates/nearo-runtime",
   "crates/nearo-transport",
 ]
 resolver = "2"
@@ -22,7 +23,9 @@ ed25519-dalek = { version = "2", features = ["zeroize"] }
 futures = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+if-addrs = "0.15"
 mdns-sd = "0.21"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 quinn = "0.11"
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

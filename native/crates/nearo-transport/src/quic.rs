@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use nearo_core::{NetworkContext, RouteCandidate};
@@ -14,6 +14,24 @@ use crate::{ConnectedPeer, ConnectionMetadata, PeerTarget, TransportAdapter, Tra
 
 const SERVER_NAME: &str = "nearo.local";
 const ALPN: &[u8] = b"nearo/1";
+/// Long enough for a person to read an incoming offer and decide.
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Shared transport tuning.
+///
+/// Quinn's 30-second default idle timeout closes the connection while the
+/// sender is still waiting for the receiver to accept the offer.
+fn transport_config() -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+    config.max_idle_timeout(Some(
+        MAX_IDLE_TIMEOUT
+            .try_into()
+            .expect("idle timeout fits in a QUIC varint"),
+    ));
+    Arc::new(config)
+}
 
 #[derive(Clone)]
 pub struct QuicIdentity {
@@ -45,6 +63,37 @@ impl QuicIdentity {
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
+
+    /// Loads the persisted QUIC identity, generating and storing one when absent.
+    ///
+    /// The certificate fingerprint is pinned by every peer that pairs with this
+    /// device, so it must survive a restart or all existing pairings break.
+    pub fn load_or_create(
+        certificate_path: &Path,
+        private_key_path: &Path,
+    ) -> Result<Self, TransportError> {
+        match (fs::read(certificate_path), fs::read(private_key_path)) {
+            (Ok(certificate_der), Ok(private_key_der))
+                if !certificate_der.is_empty() && !private_key_der.is_empty() =>
+            {
+                let fingerprint = certificate_fingerprint(&certificate_der);
+                Ok(Self {
+                    certificate_der,
+                    private_key_der,
+                    fingerprint,
+                })
+            }
+            _ => {
+                let identity = Self::generate()?;
+                if let Some(parent) = certificate_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(certificate_path, &identity.certificate_der)?;
+                nearo_protocol::store_secret_file(private_key_path, &identity.private_key_der)?;
+                Ok(identity)
+            }
+        }
+    }
 }
 
 pub struct QuicListener {
@@ -64,7 +113,8 @@ impl QuicListener {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let quic_tls = QuicServerConfig::try_from(tls)
             .map_err(|error| TransportError::Other(error.to_string()))?;
-        let server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+        server_config.transport_config(transport_config());
         let endpoint =
             quinn::Endpoint::server(server_config, bind_address).map_err(TransportError::Io)?;
         Ok(Self {
@@ -151,7 +201,8 @@ impl QuicDirectAdapter {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let quic_tls = QuicClientConfig::try_from(tls)
             .map_err(|error| TransportError::Other(error.to_string()))?;
-        let client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
+        let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
+        client_config.transport_config(transport_config());
         let mut endpoint = quinn::Endpoint::client(bind_address).map_err(TransportError::Io)?;
         endpoint.set_default_client_config(client_config);
 

@@ -243,15 +243,27 @@ measurements are still outstanding.
 
 ### Phase 1 — Desktop LAN MVP
 
-- [ ] Tauri 2 shell and command/event bridge
+- [x] Tauri 2 shell and command/event bridge backed by `nearo-runtime`
+- [x] Persistent device and QUIC identity, so pairings survive a restart
+- [x] Trusted-device store, pairing window, and confirmation for unknown devices
+- [x] Cancel, resume, and atomic finalization
+- [ ] Pause and resume from the UI (cancel then re-send resumes today)
 - [ ] macOS Local Network permission onboarding
 - [ ] Windows Firewall rule onboarding
-- [ ] Real mDNS two-machine discovery tests
+- [ ] Two-machine macOS ↔ Windows discovery and transfer run
 - [ ] Folder manifest and safe directory creation
-- [ ] Pause/cancel/resume and atomic finalization
-- [ ] Trusted-device store with revoke UI
+- [ ] Revoke UI for a trusted device
 
 Exit criterion: macOS ↔ Windows transfers files/folders on LAN with no internet and survives app restart.
+
+Current evidence: `native/crates/nearo-runtime/tests/lan_transfer.rs` runs two
+complete runtimes in one process through the real bridge — signed pairing, trust
+store, pinned QUIC, the offer prompt, and verified disk-backed delivery — and
+covers decline, a closed pairing window, single-use pairing, and restart
+persistence. An opt-in test (`cargo test -p nearo-runtime -- --ignored`) confirms
+mDNS discovery on a real network interface. The macOS ↔ Windows run on two
+physical machines is still outstanding; see the manual procedure in
+`docs/PRODUCTION_READINESS.md`.
 
 ### Phase 2 — Mobile local transport
 
@@ -309,8 +321,11 @@ Exit criterion: no unresolved critical/high security finding and all release com
 1. ~~Add persistent Ed25519 identity and sign `PairingBundle`/`TransferManifest`.~~ Done.
 2. ~~Implement disk-backed `TransferReceiver` with `.part` staging and atomic rename.~~ Done; quota reservation is still outstanding.
 3. ~~Implement the file sender over the framed QUIC transport.~~ Done on a single bidirectional stream; bounded concurrent uni-streams are still outstanding.
-4. Implement the `nearo-bridge` trait in the macOS/Windows desktop shell.
+4. ~~Implement the `nearo-bridge` trait in the macOS/Windows desktop shell.~~ Done
+   in `native/crates/nearo-runtime`, wired through `src-tauri`. Android and iOS
+   keep the fail-closed command surface until Phase 2.
 5. Run the first two-machine macOS LAN transfer through the real UI bridge.
+   Outstanding: needs two physical machines.
 
-Items 4 and 5 remain the release gate for enabling transfer actions in the shipped
-shell; until they land, the Tauri commands stay fail-closed.
+The next slice is platform permission onboarding (macOS Local Network, Windows
+Firewall), folder transfers, and the revoke UI.

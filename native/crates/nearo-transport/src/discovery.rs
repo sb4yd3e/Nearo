@@ -69,6 +69,19 @@ impl LanDiscovery {
         Ok(())
     }
 
+    /// Withdraws this device's advertisement while keeping browsing alive.
+    pub fn stop_advertising(&mut self) -> Result<(), DiscoveryError> {
+        if let Some(fullname) = self.registered_fullname.take() {
+            self.daemon.unregister(&fullname)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_advertising(&self) -> bool {
+        self.registered_fullname.is_some()
+    }
+
     pub fn browse(&self) -> Result<mdns_sd::Receiver<ServiceEvent>, DiscoveryError> {
         Ok(self.daemon.browse(SERVICE_TYPE)?)
     }
@@ -141,4 +154,6 @@ pub enum DiscoveryError {
     InvalidDiscoveryId,
     #[error("advertisement has an invalid protocol version: {0}")]
     InvalidProtocol(#[from] std::num::ParseIntError),
+    #[error("could not start the discovery thread: {0}")]
+    Thread(std::io::Error),
 }
