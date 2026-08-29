@@ -25,9 +25,34 @@ jobs:
       - run: cargo clippy --workspace --all-targets --manifest-path native/Cargo.toml -- -D warnings
       - run: cargo test --workspace --manifest-path native/Cargo.toml
 
+  release:
+    name: Create the pre-release
+    needs: quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Create the pre-release if it does not exist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
+            exit 0
+          fi
+          notes="docs/release-notes-${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" --title "Nearo $GITHUB_REF_NAME" \
+              --prerelease --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" --title "Nearo $GITHUB_REF_NAME" \
+              --prerelease --generate-notes
+          fi
+
   desktop:
     name: ${{ matrix.name }}
-    needs: quality
+    needs: release
     strategy:
       fail-fast: false
       matrix:
@@ -60,12 +85,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
+          releaseName: Nearo ${{ github.ref_name }}
           prerelease: true
           args: ${{ matrix.args }}
 
   android:
     name: Android ARM64 debug APK
-    needs: quality
+    needs: release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
