@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -15,8 +15,8 @@ use std::{
 use async_trait::async_trait;
 use nearo_bridge::{
     BridgeError, DeviceState, IncomingOffer, NearoBridge, NearoState, OfferFile, OfferIdRequest,
-    PairRequest, PairingState, PeerState, Platform, ReleaseFilesRequest, RuntimeState,
-    SelectedFile, SendFilesRequest, TransferIdRequest, TransferState, TransferStatus,
+    PairRequest, PairingState, PeerIdRequest, PeerState, Platform, ReleaseFilesRequest,
+    RuntimeState, SelectedFile, SendFilesRequest, TransferIdRequest, TransferState, TransferStatus,
     UpdateSettingsRequest, validate_opaque_id,
 };
 use nearo_protocol::{
@@ -25,10 +25,10 @@ use nearo_protocol::{
 };
 use nearo_transport::{
     ConnectedPeer, DiscoveredPeer, LanPresence, PeerTarget, QuicDirectAdapter, QuicIdentity,
-    QuicListener, TransportAdapter, receive_transfer, send_transfer,
+    QuicListener, TransportAdapter, TransportError, receive_transfer, send_transfer,
 };
 use tokio::{
-    sync::{broadcast, oneshot},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -46,6 +46,14 @@ const OFFER_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// Progress arrives per chunk; publishing every one would flood the shell's IPC.
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_SELECTED_FILES: usize = 500;
+/// Opaque file handles are kept until released; bound the map so repeated picking
+/// cannot grow it without limit.
+const MAX_TRACKED_FILES: usize = 2_000;
+/// Concurrent inbound connections. Each holds a slot until it finishes or the
+/// QUIC idle timeout closes it.
+/// ponytail: a peer that connects and stays silent occupies a slot for the idle
+/// timeout. Add per-address rate limiting if that ever matters outside a LAN.
+const MAX_INBOUND_CONNECTIONS: usize = 8;
 
 /// Everything the platform shell must supply.
 pub struct RuntimeConfig {
@@ -74,6 +82,13 @@ struct PendingOffer {
     decision: oneshot::Sender<bool>,
 }
 
+/// The transfer currently occupying the single transfer slot.
+struct ActiveTransfer {
+    id: String,
+    /// Notified once to stop the transfer; the receiver keeps its `.part` staging.
+    cancel: Arc<Notify>,
+}
+
 /// The mutable slice of state that is not already owned by a store.
 #[derive(Default)]
 struct StateModel {
@@ -86,6 +101,9 @@ struct StateModel {
     transfer: Option<TransferState>,
 }
 
+/// Lock order, where more than one is held: `settings` → `model` → `trust`.
+/// `files`, `pending_offer`, and `active_transfer` are leaves and are only ever
+/// taken alone. `publish` takes the first three, so never call it while holding one.
 struct Shared {
     identity: DeviceIdentity,
     settings_path: PathBuf,
@@ -97,7 +115,7 @@ struct Shared {
     files: Mutex<HashMap<String, PickedFile>>,
     model: Mutex<StateModel>,
     pending_offer: Mutex<Option<PendingOffer>>,
-    active_transfer: Mutex<Option<(String, JoinHandle<()>)>>,
+    active_transfer: Mutex<Option<ActiveTransfer>>,
     updates: broadcast::Sender<NearoState>,
 }
 
@@ -132,10 +150,11 @@ impl NearoRuntime {
         let settings = load_settings(&settings_path, &config.default_device_name)?;
         let trust = TrustStore::load(config.data_directory.join(TRUST_FILE))?;
 
-        // Bind on every interface so a peer can reach us on any LAN address it
-        // learned from the pairing bundle.
+        // Bind IPv4 on every interface. A `[::]` socket would look more general
+        // but refuses IPv4 peers on Windows, where IPV6_V6ONLY defaults on, and
+        // IPv4 is the only route Phase 1 advertises.
         let listener = Arc::new(QuicListener::bind(
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             &quic,
         )?);
         let port = listener.local_addr()?.port();
@@ -277,6 +296,8 @@ impl Shared {
                         .then(|| route_label(TransferRoute::LanQuic).to_owned())
                         .or_else(|| Some("ต้องสแกน QR ก่อนส่ง".to_owned())),
                     online: dialable && (live.is_some() || !peer.addresses.is_empty()),
+                    verification_code: dialable
+                        .then(|| verification_code(&peer.identity_key, &peer.certificate_sha256)),
                 }
             })
             .collect();
@@ -329,29 +350,36 @@ impl Shared {
     }
 
     fn transfer_is_active(&self) -> bool {
-        lock(&self.model).transfer.as_ref().is_some_and(|transfer| {
-            matches!(
-                transfer.status,
-                TransferStatus::Connecting
-                    | TransferStatus::AwaitingAcceptance
-                    | TransferStatus::Transferring
-                    | TransferStatus::Verifying
-            )
-        })
+        lock(&self.model).transfer.as_ref().is_some_and(is_running)
     }
 
-    fn set_transfer(&self, transfer: Option<TransferState>) {
-        lock(&self.model).transfer = transfer;
-        self.publish();
-    }
-
-    fn update_transfer(&self, apply: impl FnOnce(&mut TransferState)) {
-        let mut model = lock(&self.model);
-        if let Some(transfer) = model.transfer.as_mut() {
-            apply(transfer);
+    /// Claims the single transfer slot, or reports that it is already taken.
+    ///
+    /// Checking and setting under one lock is what stops a send and an incoming
+    /// offer from both believing they own the slot.
+    fn try_begin_transfer(&self, transfer: TransferState, cancel: Arc<Notify>) -> bool {
+        let id = transfer.id.clone();
+        {
+            let mut model = lock(&self.model);
+            if model.transfer.as_ref().is_some_and(is_running) {
+                return false;
+            }
+            model.transfer = Some(transfer);
         }
-        drop(model);
+        *lock(&self.active_transfer) = Some(ActiveTransfer { id, cancel });
         self.publish();
+        true
+    }
+
+    /// Releases the slot if `id` still owns it, then applies the final status.
+    fn finish_transfer(&self, id: &str, apply: impl FnOnce(&mut TransferState)) {
+        {
+            let mut active = lock(&self.active_transfer);
+            if active.as_ref().is_some_and(|current| current.id == id) {
+                active.take();
+            }
+        }
+        self.update_matching_transfer(id, apply);
     }
 
     fn update_matching_transfer(&self, id: &str, apply: impl FnOnce(&mut TransferState)) {
@@ -362,6 +390,16 @@ impl Shared {
         drop(model);
         self.publish();
     }
+}
+
+fn is_running(transfer: &TransferState) -> bool {
+    matches!(
+        transfer.status,
+        TransferStatus::Connecting
+            | TransferStatus::AwaitingAcceptance
+            | TransferStatus::Transferring
+            | TransferStatus::Verifying
+    )
 }
 
 fn route_label(route: TransferRoute) -> &'static str {
@@ -386,22 +424,39 @@ fn now_unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Accepts inbound connections forever, one task per peer.
+/// Accepts inbound connections, one bounded task per peer.
 async fn accept_incoming(listener: Arc<QuicListener>, shared: Arc<Shared>) {
+    let slots = Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS));
     loop {
-        let Ok(peer) = listener.accept().await else {
-            // A single failed handshake must not stop the device from receiving.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let peer = match listener.accept().await {
+            Ok(peer) => peer,
+            // The endpoint is gone; nothing further will ever arrive.
+            Err(TransportError::Unavailable(_)) => break,
+            Err(_) => {
+                // A single failed handshake must not stop the device receiving.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            // Shed load rather than queue: the sender can retry.
+            drop(peer);
             continue;
         };
         let shared = Arc::clone(&shared);
         tokio::spawn(async move {
-            let _ = receive_one(peer, shared).await;
+            let _ = receive_one(peer, shared, slot).await;
         });
     }
 }
 
-async fn receive_one(mut peer: ConnectedPeer, shared: Arc<Shared>) -> Result<(), RuntimeError> {
+async fn receive_one(
+    mut peer: ConnectedPeer,
+    shared: Arc<Shared>,
+    slot: OwnedSemaphorePermit,
+) -> Result<(), RuntimeError> {
+    // Held for the lifetime of this connection so the accept loop stays bounded.
+    let _slot = slot;
     let local_device = shared.device();
     let destination = shared.download_directory.clone();
     let route = peer.metadata.route;
@@ -415,10 +470,12 @@ async fn receive_one(mut peer: ConnectedPeer, shared: Arc<Shared>) -> Result<(),
     // Set only when this connection actually opened a transfer, so a declined or
     // rejected offer never rewrites the state of an earlier one.
     let started: Arc<Mutex<Option<String>>> = Arc::default();
+    let cancel = Arc::new(Notify::new());
     let decide_shared = Arc::clone(&shared);
     let decide_started = Arc::clone(&started);
+    let decide_cancel = Arc::clone(&cancel);
     let decide = async move |manifest: &TransferManifest| {
-        let accepted = decide_incoming_offer(&decide_shared, manifest, route).await;
+        let accepted = decide_incoming_offer(&decide_shared, manifest, route, &decide_cancel).await;
         if accepted.is_some() {
             *lock(&decide_started) = Some(manifest.session_id.to_string());
         }
@@ -426,27 +483,35 @@ async fn receive_one(mut peer: ConnectedPeer, shared: Arc<Shared>) -> Result<(),
     };
 
     let progress_shared = Arc::clone(&shared);
+    let progress_started = Arc::clone(&started);
     let mut last_publish = Instant::now() - PROGRESS_PUBLISH_INTERVAL;
     let mut progress = move |bytes: u64| {
         if last_publish.elapsed() < PROGRESS_PUBLISH_INTERVAL {
             return;
         }
         last_publish = Instant::now();
-        progress_shared.update_transfer(|transfer| {
-            transfer.status = TransferStatus::Transferring;
-            transfer.bytes_confirmed = bytes;
-        });
+        let id = lock(&progress_started).clone();
+        if let Some(id) = id {
+            progress_shared.update_matching_transfer(&id, |transfer| {
+                transfer.status = TransferStatus::Transferring;
+                transfer.bytes_confirmed = bytes;
+            });
+        }
     };
 
-    let outcome = receive_transfer(
-        &mut peer,
-        &local_device,
-        &destination,
-        is_trusted,
-        decide,
-        &mut progress,
-    )
-    .await;
+    // Cancelling drops the receive future between awaits; the `.part` file and its
+    // committed-chunk bitmap survive, so the same transfer can be resumed.
+    let outcome = tokio::select! {
+        result = receive_transfer(
+            &mut peer,
+            &local_device,
+            &destination,
+            is_trusted,
+            decide,
+            &mut progress,
+        ) => Some(result),
+        () = cancel.notified() => None,
+    };
 
     lock(&shared.pending_offer).take();
     lock(&shared.model).incoming = None;
@@ -454,20 +519,27 @@ async fn receive_one(mut peer: ConnectedPeer, shared: Arc<Shared>) -> Result<(),
     let session_id = lock(&started).clone();
     let Some(session_id) = session_id else {
         shared.publish();
-        return outcome
-            .map(|_| ())
-            .map_err(|error| RuntimeError::Transfer(error.to_string()));
+        return match outcome {
+            Some(Err(error)) => Err(RuntimeError::Transfer(error.to_string())),
+            _ => Ok(()),
+        };
     };
     match outcome {
-        Ok(_) => {
-            shared.update_matching_transfer(&session_id, |transfer| {
+        None => {
+            shared.finish_transfer(&session_id, |transfer| {
+                transfer.status = TransferStatus::Cancelled;
+            });
+            Ok(())
+        }
+        Some(Ok(_)) => {
+            shared.finish_transfer(&session_id, |transfer| {
                 transfer.status = TransferStatus::Completed;
                 transfer.bytes_confirmed = transfer.total_bytes;
             });
             Ok(())
         }
-        Err(error) => {
-            shared.update_matching_transfer(&session_id, |transfer| {
+        Some(Err(error)) => {
+            shared.finish_transfer(&session_id, |transfer| {
                 transfer.status = TransferStatus::Failed;
                 transfer.error = Some("รับไฟล์ไม่สำเร็จ".to_owned());
             });
@@ -481,6 +553,7 @@ async fn decide_incoming_offer(
     shared: &Arc<Shared>,
     manifest: &TransferManifest,
     route: TransferRoute,
+    cancel: &Arc<Notify>,
 ) -> Option<Vec<Uuid>> {
     if shared.transfer_is_active() {
         return None;
@@ -494,22 +567,24 @@ async fn decide_incoming_offer(
     };
 
     let begin = |shared: &Arc<Shared>| {
-        shared.set_transfer(Some(TransferState {
-            id: manifest.session_id.to_string(),
-            status: TransferStatus::Transferring,
-            peer_name: sender_name.clone(),
-            route: Some(route_label(route).to_owned()),
-            total_bytes: manifest.total_bytes,
-            bytes_confirmed: 0,
-            error: None,
-        }));
+        shared.try_begin_transfer(
+            TransferState {
+                id: manifest.session_id.to_string(),
+                status: TransferStatus::Transferring,
+                peer_name: sender_name.clone(),
+                route: Some(route_label(route).to_owned()),
+                total_bytes: manifest.total_bytes,
+                bytes_confirmed: 0,
+                error: None,
+            },
+            Arc::clone(cancel),
+        )
     };
 
     let already_trusted = lock(&shared.trust).trusts_key(&manifest.sender.identity_key);
     // An unknown device is always shown to the user, whatever the setting says.
     if already_trusted && !lock(&shared.settings).require_acceptance {
-        begin(shared);
-        return Some(accepted_file_ids);
+        return begin(shared).then_some(accepted_file_ids);
     }
 
     let offer_id = format!("offer_{}", manifest.session_id.simple());
@@ -557,14 +632,14 @@ async fn decide_incoming_offer(
             addresses: Vec::new(),
             paired_at_unix_ms: now_unix_ms(),
         };
-        if lock(&shared.trust).remember(remembered).is_err() {
+        let remembered = lock(&shared.trust).remember(remembered);
+        if remembered.is_err() {
             shared.publish();
             return None;
         }
         shared.close_pairing_window();
     }
-    begin(shared);
-    Some(accepted_file_ids)
+    begin(shared).then_some(accepted_file_ids)
 }
 
 #[async_trait]
@@ -617,6 +692,7 @@ impl NearoBridge for NearoRuntime {
             });
             files.insert(id, picked);
         }
+        prune_tracked_files(&mut files);
         drop(files);
 
         for file in &selected {
@@ -717,31 +793,43 @@ impl NearoBridge for NearoRuntime {
         }
 
         let transfer_id = manifest.session_id.to_string();
-        self.shared.set_transfer(Some(TransferState {
-            id: transfer_id.clone(),
-            status: TransferStatus::Connecting,
-            peer_name: peer.name.clone(),
-            route: Some(route_label(TransferRoute::LanQuic).to_owned()),
-            total_bytes: manifest.total_bytes,
-            bytes_confirmed: 0,
-            error: None,
-        }));
+        let cancel = Arc::new(Notify::new());
+        if !self.shared.try_begin_transfer(
+            TransferState {
+                id: transfer_id.clone(),
+                status: TransferStatus::Connecting,
+                peer_name: peer.name.clone(),
+                route: Some(route_label(TransferRoute::LanQuic).to_owned()),
+                total_bytes: manifest.total_bytes,
+                bytes_confirmed: 0,
+                error: None,
+            },
+            Arc::clone(&cancel),
+        ) {
+            return Err(BridgeError::Failed("มีการส่งไฟล์ที่ยังไม่เสร็จอยู่".to_owned()));
+        }
 
         let shared = Arc::clone(&self.shared);
-        let handle = tokio::spawn(async move {
-            let outcome = run_send(&shared, &peer, &manifest, &addresses, &sources).await;
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                result = run_send(&shared, &transfer_id, &peer, &manifest, &addresses, &sources)
+                    => Some(result),
+                () = cancel.notified() => None,
+            };
             match outcome {
-                Ok(()) => shared.update_transfer(|transfer| {
+                None => shared.finish_transfer(&transfer_id, |transfer| {
+                    transfer.status = TransferStatus::Cancelled;
+                }),
+                Some(Ok(())) => shared.finish_transfer(&transfer_id, |transfer| {
                     transfer.status = TransferStatus::Completed;
                     transfer.bytes_confirmed = transfer.total_bytes;
                 }),
-                Err(message) => shared.update_transfer(|transfer| {
+                Some(Err(message)) => shared.finish_transfer(&transfer_id, |transfer| {
                     transfer.status = TransferStatus::Failed;
                     transfer.error = Some(message);
                 }),
             }
         });
-        *lock(&self.shared.active_transfer) = Some((transfer_id, handle));
         Ok(())
     }
 
@@ -759,7 +847,8 @@ impl NearoBridge for NearoRuntime {
         *lock(&self.shared.settings) = settings;
         self.apply_presence();
         // The advertised name is part of the signed bundle, so it must be reissued.
-        if lock(&self.shared.model).pairing.is_some() {
+        let pairing_open = lock(&self.shared.model).pairing.is_some();
+        if pairing_open {
             let _ = self.refresh_pairing_material();
         }
         self.shared.publish();
@@ -774,28 +863,56 @@ impl NearoBridge for NearoRuntime {
         answer_offer(&self.shared, &request.offer_id, false)
     }
 
+    async fn forget_peer(&self, request: PeerIdRequest) -> Result<(), BridgeError> {
+        validate_opaque_id(&request.peer_id)?;
+        let device_id = Uuid::parse_str(&request.peer_id)
+            .map_err(|_| BridgeError::InvalidInput("invalid peer identifier"))?;
+        lock(&self.shared.trust)
+            .forget(device_id)
+            .map_err(|_| BridgeError::Failed("ลบการจับคู่ไม่สำเร็จ".to_owned()))?;
+        self.shared.publish();
+        Ok(())
+    }
+
     async fn cancel_transfer(&self, request: TransferIdRequest) -> Result<(), BridgeError> {
         validate_opaque_id(&request.transfer_id)?;
-        let handle = {
+        let cancel = {
             let mut active = lock(&self.shared.active_transfer);
             match active.as_ref() {
-                Some((id, _)) if *id == request.transfer_id => active.take().map(|(_, h)| h),
+                Some(current) if current.id == request.transfer_id => {
+                    active.take().map(|current| current.cancel)
+                }
                 _ => None,
             }
         };
-        if let Some(handle) = handle {
-            handle.abort();
-        }
         // An interrupted receive keeps its .part staging, so the transfer resumes.
+        if let Some(cancel) = cancel {
+            // notify_one leaves a permit, so it works whether or not the transfer
+            // task is already waiting on it.
+            cancel.notify_one();
+        }
         if let Some(pending) = lock(&self.shared.pending_offer).take() {
             let _ = pending.decision.send(false);
         }
-        self.shared.update_transfer(|transfer| {
-            if transfer.id == request.transfer_id {
+        self.shared
+            .update_matching_transfer(&request.transfer_id, |transfer| {
                 transfer.status = TransferStatus::Cancelled;
-            }
-        });
+            });
         Ok(())
+    }
+}
+
+/// Drops the oldest handles once the map grows past its ceiling.
+///
+/// Ids are UUIDv7, so lexical order is arrival order.
+fn prune_tracked_files(files: &mut HashMap<String, PickedFile>) {
+    if files.len() <= MAX_TRACKED_FILES {
+        return;
+    }
+    let mut ids: Vec<String> = files.keys().cloned().collect();
+    ids.sort_unstable();
+    for id in ids.into_iter().take(files.len() - MAX_TRACKED_FILES) {
+        files.remove(&id);
     }
 }
 
@@ -814,6 +931,8 @@ fn answer_offer(shared: &Arc<Shared>, offer_id: &str, accepted: bool) -> Result<
 }
 
 /// Live mDNS addresses first, then the ones recorded when the peer was paired.
+///
+/// IPv4 only, to match the IPv4 listener; see the bind comment in `start`.
 fn connect_addresses(
     peer: &crate::store::TrustedPeer,
     discovered: &[DiscoveredPeer],
@@ -829,21 +948,19 @@ fn connect_addresses(
             addresses.push(*address);
         }
     }
+    addresses.retain(SocketAddr::is_ipv4);
     addresses
 }
 
 async fn run_send(
     shared: &Arc<Shared>,
+    transfer_id: &str,
     peer: &crate::store::TrustedPeer,
     manifest: &TransferManifest,
     addresses: &[SocketAddr],
     sources: &HashMap<Uuid, PathBuf>,
 ) -> Result<(), String> {
-    let bind = if addresses.iter().all(SocketAddr::is_ipv4) {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    };
+    let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
     let adapter = QuicDirectAdapter::new(bind, &peer.certificate_der, TransferRoute::LanQuic)
         .map_err(|_| "เตรียมการเชื่อมต่อไม่สำเร็จ".to_owned())?;
 
@@ -856,16 +973,19 @@ async fn run_send(
         .await
         .map_err(|_| "เชื่อมต่ออุปกรณ์ปลายทางไม่ได้".to_owned())?;
 
-    shared.update_transfer(|transfer| transfer.status = TransferStatus::AwaitingAcceptance);
+    shared.update_matching_transfer(transfer_id, |transfer| {
+        transfer.status = TransferStatus::AwaitingAcceptance;
+    });
 
     let progress_shared = Arc::clone(shared);
+    let progress_id = transfer_id.to_owned();
     let mut last_publish = Instant::now() - PROGRESS_PUBLISH_INTERVAL;
     let mut progress = move |bytes: u64| {
         if last_publish.elapsed() < PROGRESS_PUBLISH_INTERVAL {
             return;
         }
         last_publish = Instant::now();
-        progress_shared.update_transfer(|transfer| {
+        progress_shared.update_matching_transfer(&progress_id, |transfer| {
             transfer.status = TransferStatus::Transferring;
             transfer.bytes_confirmed = bytes;
         });

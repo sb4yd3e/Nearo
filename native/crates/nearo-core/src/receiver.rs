@@ -18,6 +18,10 @@ use uuid::Uuid;
 
 const PART_SUFFIX: &str = ".nearopart";
 const STATE_SUFFIX: &str = ".nearostate";
+/// How many `name (n).ext` variants to try before giving up on a colliding name.
+const MAX_NAME_VARIANTS: u32 = 999;
+/// Headroom kept free so a transfer cannot fill the disk to the last byte.
+const FREE_SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
 /// A single in-progress file backed by a `.part` staging file.
 struct FileSink {
@@ -33,12 +37,8 @@ struct FileSink {
 
 impl FileSink {
     fn open(root: &Path, manifest: FileManifest) -> Result<Self, ReceiverError> {
-        let final_path = safe_destination(root, &manifest.relative_path)?;
-        if final_path.symlink_metadata().is_ok() {
-            return Err(ReceiverError::DestinationExists(
-                manifest.relative_path.clone(),
-            ));
-        }
+        let base = safe_destination(root, &manifest.relative_path)?;
+        let final_path = choose_destination(&base, &manifest)?;
         let part_path = with_suffix(&final_path, PART_SUFFIX);
         let state_path = with_suffix(&final_path, STATE_SUFFIX);
         reject_symlink(&part_path)?;
@@ -189,6 +189,24 @@ impl TransferReceiver {
         let accepted: HashSet<Uuid> = accepted_file_ids.iter().copied().collect();
         fs::create_dir_all(root)?;
 
+        let required: u64 = manifest
+            .files
+            .iter()
+            .filter(|file| accepted.contains(&file.id))
+            .try_fold(0_u64, |sum, file| {
+                sum.checked_add(file.size)
+                    .ok_or(ReceiverError::TotalSizeOverflow)
+            })?;
+        // Refuse before writing anything rather than filling the disk and failing
+        // halfway through. Resumed bytes are counted again, which is conservative.
+        let available = fs4::available_space(root).unwrap_or(u64::MAX);
+        if available < required.saturating_add(FREE_SPACE_MARGIN) {
+            return Err(ReceiverError::InsufficientSpace {
+                required,
+                available,
+            });
+        }
+
         let mut files = BTreeMap::new();
         let mut total_bytes = 0_u64;
         for file in &manifest.files {
@@ -279,6 +297,59 @@ impl TransferReceiver {
     }
 }
 
+/// Picks where this file lands, never overwriting anything that already exists.
+///
+/// A staging pair left by an interrupted transfer of the *same* file wins, so a
+/// resume continues in place instead of starting a new `name (2).ext`. Otherwise
+/// the first variant with no final file and no foreign staging is used.
+fn choose_destination(base: &Path, manifest: &FileManifest) -> Result<PathBuf, ReceiverError> {
+    let header = state_header(manifest);
+    let mut fresh = None;
+
+    for index in 1..=MAX_NAME_VARIANTS {
+        let candidate = name_variant(base, index);
+        let state_path = with_suffix(&candidate, STATE_SUFFIX);
+        if state_matches(&state_path, &header) {
+            return Ok(candidate);
+        }
+        if fresh.is_none()
+            && candidate.symlink_metadata().is_err()
+            && state_path.symlink_metadata().is_err()
+            && with_suffix(&candidate, PART_SUFFIX)
+                .symlink_metadata()
+                .is_err()
+        {
+            fresh = Some(candidate);
+        }
+    }
+
+    fresh.ok_or_else(|| ReceiverError::DestinationExists(manifest.relative_path.clone()))
+}
+
+/// `report.pdf`, then `report (2).pdf`, `report (3).pdf`, and so on.
+fn name_variant(base: &Path, index: u32) -> PathBuf {
+    if index == 1 {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let suffix = base
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    base.with_file_name(format!("{stem} ({index}){suffix}"))
+}
+
+fn state_matches(state_path: &Path, header: &str) -> bool {
+    let Ok(mut file) = File::open(state_path) else {
+        return false;
+    };
+    let mut prefix = vec![0_u8; header.len()];
+    file.read_exact(&mut prefix).is_ok() && prefix == header.as_bytes()
+}
+
 fn state_header(manifest: &FileManifest) -> String {
     format!(
         "{}:{}:{}\n",
@@ -358,6 +429,8 @@ pub enum ReceiverError {
     NoAcceptedFiles,
     #[error("accepted file sizes overflow")]
     TotalSizeOverflow,
+    #[error("not enough free space: {required} bytes needed, {available} available")]
+    InsufficientSpace { required: u64, available: u64 },
     #[error("manifest destination is unsafe: {0}")]
     UnsafeDestination(String),
     #[error("a file already exists at the destination: {0}")]
@@ -543,6 +616,66 @@ mod tests {
             ReceiverError::Incomplete
         ));
         assert!(!fixture.destination.path().join("partial.bin").exists());
+    }
+
+    #[test]
+    fn a_colliding_name_lands_beside_the_existing_file() {
+        let fixture = fixture("photo.jpg", b"second arrival".to_vec(), 8);
+        fs::write(
+            fixture.destination.path().join("photo.jpg"),
+            b"already here",
+        )
+        .expect("existing file");
+        let ids = accepted(&fixture);
+        let mut receiver =
+            TransferReceiver::open(fixture.destination.path(), &fixture.manifest, &ids)
+                .expect("receiver");
+
+        for index in 0..fixture.manifest.files[0].chunks.len() {
+            receiver
+                .accept_chunk(ids[0], index as u32, &chunk_bytes(&fixture, index))
+                .expect("chunk accepted");
+        }
+        let published = receiver.finalize().expect("finalize");
+
+        assert_eq!(
+            published[0].file_name().and_then(|name| name.to_str()),
+            Some("photo (2).jpg")
+        );
+        assert_eq!(
+            fs::read(fixture.destination.path().join("photo.jpg")).expect("original"),
+            b"already here",
+            "an existing file is never overwritten"
+        );
+        assert_eq!(fs::read(&published[0]).expect("published"), fixture.payload);
+    }
+
+    #[test]
+    fn a_resumed_file_keeps_its_original_name() {
+        let fixture = fixture("resume-name.bin", b"0123456789".repeat(3), 8);
+        let ids = accepted(&fixture);
+        let mut first = TransferReceiver::open(fixture.destination.path(), &fixture.manifest, &ids)
+            .expect("receiver");
+        first
+            .accept_chunk(ids[0], 0, &chunk_bytes(&fixture, 0))
+            .expect("first chunk");
+        drop(first);
+
+        let mut resumed =
+            TransferReceiver::open(fixture.destination.path(), &fixture.manifest, &ids)
+                .expect("resumed receiver");
+        for index in 1..fixture.manifest.files[0].chunks.len() {
+            resumed
+                .accept_chunk(ids[0], index as u32, &chunk_bytes(&fixture, index))
+                .expect("chunk");
+        }
+        let published = resumed.finalize().expect("finalize");
+
+        assert_eq!(
+            published[0].file_name().and_then(|name| name.to_str()),
+            Some("resume-name.bin"),
+            "resuming must not create a second variant"
+        );
     }
 
     #[test]

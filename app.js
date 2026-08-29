@@ -57,7 +57,7 @@ function normalizePeer(peer) {
   const id = safeText(peer?.id, 128);
   const name = safeText(peer?.name, 256);
   if (!id || !name) return null;
-  return { id, name, platform: safeText(peer.platform, 64), route: safeText(peer.route, 64), online: peer.online !== false };
+  return { id, name, platform: safeText(peer.platform, 64), route: safeText(peer.route, 64), online: peer.online !== false, verificationCode: safeText(peer.verificationCode, 16).toUpperCase() };
 }
 
 function validQrDataUrl(value) {
@@ -104,6 +104,7 @@ function createBridge() {
     acceptOffer: (payload) => command('accept_offer', payload),
     declineOffer: (payload) => command('decline_offer', payload),
     cancelTransfer: (payload) => command('cancel_transfer', payload),
+    forgetPeer: (payload) => command('forget_peer', payload),
     releaseFiles: (payload) => command('release_files', payload),
     subscribe: tauri.event?.listen ? (listener) => tauri.event.listen('nearo://state', (event) => listener(event.payload)) : undefined
   };
@@ -152,7 +153,7 @@ function renderPeers() {
     list.innerHTML = '<div class="empty-state">ยังไม่พบอุปกรณ์ใกล้เคียง</div>';
     return;
   }
-  list.innerHTML = state.peers.map((peer) => `<button class="peer-row" type="button" data-peer-id="${escapeHtml(peer.id)}"><span class="peer-avatar">${escapeHtml(peer.name.slice(0, 1).toUpperCase())}</span><span class="peer-copy"><strong>${escapeHtml(peer.name)}</strong><small>${escapeHtml(peer.platform || 'Nearo device')}</small></span><span class="peer-route">${escapeHtml(peer.route || 'กำลังเลือกเส้นทาง')}</span><span data-icon="chevron" aria-hidden="true">${icons.chevron}</span></button>`).join('');
+  list.innerHTML = state.peers.map((peer) => `<button class="peer-row" type="button" data-peer-id="${escapeHtml(peer.id)}"><span class="peer-avatar">${escapeHtml(peer.name.slice(0, 1).toUpperCase())}</span><span class="peer-copy"><strong>${escapeHtml(peer.name)}</strong><small>${escapeHtml(peer.platform || 'Nearo device')}</small></span><span class="peer-route">${escapeHtml(peer.verificationCode ? `${peer.route || 'LAN'} · ${peer.verificationCode}` : peer.route || 'กำลังเลือกเส้นทาง')}</span><span data-icon="chevron" aria-hidden="true">${icons.chevron}</span></button>`).join('');
 }
 
 function renderPairing() {
@@ -218,6 +219,7 @@ function render() {
   if (!bridgeApi) setRuntimeBanner('error', 'ต้องเปิดหน้านี้ผ่านแอป Nearo เพื่อใช้งานระบบรับส่งไฟล์');
   else if (state?.runtime.error) setRuntimeBanner('error', state.runtime.error);
   else if (!ready) setRuntimeBanner('', 'กำลังเริ่ม native runtime…');
+  else if (state.runtime.status === 'ready-without-discovery') setRuntimeBanner('warning', 'ค้นหาอุปกรณ์ใกล้เคียงไม่ได้บนเครือข่ายนี้ — อนุญาต Local Network ในการตั้งค่าระบบ แล้วใช้ QR จับคู่ได้ตามปกติ');
   else $('#runtimeBanner').hidden = true;
   $('#deviceNameLabel').textContent = state?.device.name || 'อุปกรณ์นี้';
   const receiving = ready && state.device.discoverable;
@@ -355,16 +357,19 @@ $('#peerList').addEventListener('click', (event) => {
   const peer = state?.peers.find((item) => item.id === button.dataset.peerId);
   if (!peer) return;
   if (!selectedFiles.length) { showToast('เลือกไฟล์ก่อนส่ง'); $('#chooseFilesButton').focus(); return; }
-  openModal(`<div class="modal-heading"><h2 id="modalTitle">ส่งให้ ${escapeHtml(peer.name)}</h2><p>${selectedFiles.length} ไฟล์ · ${escapeHtml(formatBytes(selectedFiles.reduce((sum, file) => sum + file.size, 0)))}</p></div><div class="integrity-note">${icons.shield}<span>ปลายทางจะบันทึกไฟล์เมื่อ SHA-256 ใน authenticated manifest ตรงกันเท่านั้น</span></div><div class="modal-actions"><button class="secondary-button" id="cancelSend" type="button">ยกเลิก</button><button class="primary-button" id="confirmSend" type="button">ส่งไฟล์</button></div>`);
+  openModal(`<div class="modal-heading"><h2 id="modalTitle">ส่งให้ ${escapeHtml(peer.name)}</h2><p>${selectedFiles.length} ไฟล์ · ${escapeHtml(formatBytes(selectedFiles.reduce((sum, file) => sum + file.size, 0)))}</p></div><div class="integrity-note">${icons.shield}<span>ปลายทางจะบันทึกไฟล์เมื่อ SHA-256 ใน authenticated manifest ตรงกันเท่านั้น</span></div>${peer.verificationCode ? `<div class="integrity-note">${icons.lock}<span>รหัสยืนยันอุปกรณ์ <strong translate="no">${escapeHtml(peer.verificationCode)}</strong> ต้องตรงกับที่แสดงบนเครื่องปลายทาง</span></div>` : ''}<div class="modal-actions"><button class="secondary-button" id="cancelSend" type="button">ยกเลิก</button><button class="primary-button" id="confirmSend" type="button">ส่งไฟล์</button></div>`);
   $('#cancelSend').addEventListener('click', closeModal);
   $('#confirmSend').addEventListener('click', async () => {
     const confirm = $('#confirmSend');
     confirm.disabled = true;
     try {
-      await bridgeCall('sendFiles', { peerId: peer.id, fileIds: selectedFiles.map((file) => file.id) });
+      const fileIds = selectedFiles.map((file) => file.id);
+      await bridgeCall('sendFiles', { peerId: peer.id, fileIds });
       selectedFiles = [];
       closeModal();
       await refreshState();
+      // The manifest is already built; the native handles are no longer needed.
+      if (typeof bridgeApi?.releaseFiles === 'function') bridgeCall('releaseFiles', { fileIds }).catch(() => {});
     } catch (error) { confirm.disabled = false; showError(error); }
   });
 });
@@ -434,10 +439,27 @@ $('#copyCodeButton').addEventListener('click', async () => {
   catch { showToast('คัดลอกไม่สำเร็จ กรุณาสแกน QR แทน'); }
 });
 
+function pairedListMarkup() {
+  const peers = state?.peers ?? [];
+  if (!peers.length) return '<div class="empty-state">ยังไม่มีอุปกรณ์ที่จับคู่</div>';
+  return peers.map((peer) => `<div class="setting-row"><span class="setting-copy"><strong>${escapeHtml(peer.name)}</strong><small translate="no">${escapeHtml(peer.verificationCode || 'ยังส่งไปไม่ได้ · สแกน QR ของเครื่องนั้น')}</small></span><button class="text-button danger" type="button" data-forget-peer="${escapeHtml(peer.id)}">ลืมอุปกรณ์</button></div>`).join('');
+}
+
 function showSettings() {
   const device = state?.device;
   if (!device) return;
-  openModal(`<div class="modal-heading"><h2 id="modalTitle">ตั้งค่าอุปกรณ์</h2></div><label class="field-label" for="deviceNameInput">ชื่ออุปกรณ์<input class="field-input" id="deviceNameInput" name="device-name" maxlength="80" autocomplete="off" spellcheck="false" value="${escapeHtml(device.name)}" /></label><div class="setting-list"><div class="setting-row"><span class="setting-copy"><strong>ให้คนใกล้เคียงค้นพบ</strong><small>แสดงเครื่องนี้ใน LAN เดียวกัน</small></span><label class="switch"><input id="discoverableInput" type="checkbox" aria-label="ให้คนใกล้เคียงค้นพบ" ${device.discoverable ? 'checked' : ''}><span></span></label></div><div class="setting-row"><span class="setting-copy"><strong>ถามก่อนรับทุกครั้ง</strong><small>ตรวจผู้ส่งและไฟล์ก่อนบันทึก</small></span><label class="switch"><input id="acceptanceInput" type="checkbox" aria-label="ถามก่อนรับทุกครั้ง" ${device.requireAcceptance ? 'checked' : ''}><span></span></label></div></div><div class="modal-actions"><button class="primary-button" id="saveSettings" type="button">บันทึก</button></div>`);
+  openModal(`<div class="modal-heading"><h2 id="modalTitle">ตั้งค่าอุปกรณ์</h2></div><label class="field-label" for="deviceNameInput">ชื่ออุปกรณ์<input class="field-input" id="deviceNameInput" name="device-name" maxlength="80" autocomplete="off" spellcheck="false" value="${escapeHtml(device.name)}" /></label><div class="setting-list"><div class="setting-row"><span class="setting-copy"><strong>ให้คนใกล้เคียงค้นพบ</strong><small>แสดงเครื่องนี้ใน LAN เดียวกัน</small></span><label class="switch"><input id="discoverableInput" type="checkbox" aria-label="ให้คนใกล้เคียงค้นพบ" ${device.discoverable ? 'checked' : ''}><span></span></label></div><div class="setting-row"><span class="setting-copy"><strong>ถามก่อนรับทุกครั้ง</strong><small>ตรวจผู้ส่งและไฟล์ก่อนบันทึก</small></span><label class="switch"><input id="acceptanceInput" type="checkbox" aria-label="ถามก่อนรับทุกครั้ง" ${device.requireAcceptance ? 'checked' : ''}><span></span></label></div></div><div class="section-heading compact"><h3>อุปกรณ์ที่จับคู่ไว้</h3></div><div class="paired-list" id="pairedList">${pairedListMarkup()}</div><div class="modal-actions"><button class="primary-button" id="saveSettings" type="button">บันทึก</button></div>`);
+  $('#pairedList').addEventListener('click', async (event) => {
+    const button = event.target.closest('[data-forget-peer]');
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await bridgeCall('forgetPeer', { peerId: button.dataset.forgetPeer });
+      await refreshState();
+      $('#pairedList').innerHTML = pairedListMarkup();
+      showToast('ลบการจับคู่แล้ว');
+    } catch (error) { button.disabled = false; showError(error); }
+  });
   $('#saveSettings').addEventListener('click', async () => {
     const name = $('#deviceNameInput').value.trim();
     if (!name) { showToast('กรุณาใส่ชื่ออุปกรณ์'); $('#deviceNameInput').focus(); return; }

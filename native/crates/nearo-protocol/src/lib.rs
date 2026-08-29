@@ -12,8 +12,8 @@ pub use identity::{
     default_identity_path, store_secret_file, verify_signature,
 };
 pub use manifest::{
-    CHUNK_SIZE_DEFAULT, ChunkDigest, DeviceDescriptor, FileManifest, ManifestError,
-    TransferManifest,
+    CHUNK_SIZE_DEFAULT, CHUNK_SIZE_MAX, ChunkDigest, DeviceDescriptor, FileManifest,
+    MAX_CHUNKS_PER_FILE, MAX_FILES_PER_TRANSFER, ManifestError, TransferManifest,
 };
 pub use signaling::{
     PairingBundle, PairingCandidate, PairingError, SignalingMethod, decode_pairing_payload,

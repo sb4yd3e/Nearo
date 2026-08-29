@@ -247,12 +247,14 @@ measurements are still outstanding.
 - [x] Persistent device and QUIC identity, so pairings survive a restart
 - [x] Trusted-device store, pairing window, and confirmation for unknown devices
 - [x] Cancel, resume, and atomic finalization
+- [x] Cancel keeps `.part` staging so the next send resumes from the bitmap
+- [x] Revoke UI for a trusted device, with the shared verification code
+- [x] Free-space check before a transfer is staged
+- [x] macOS Local Network usage description and Bonjour service declaration
 - [ ] Pause and resume from the UI (cancel then re-send resumes today)
-- [ ] macOS Local Network permission onboarding
 - [ ] Windows Firewall rule onboarding
 - [ ] Two-machine macOS ↔ Windows discovery and transfer run
 - [ ] Folder manifest and safe directory creation
-- [ ] Revoke UI for a trusted device
 
 Exit criterion: macOS ↔ Windows transfers files/folders on LAN with no internet and survives app restart.
 
@@ -297,7 +299,8 @@ Exit criterion: restricted networks connect when relay is allowed, while packet 
 
 ### Phase 5 — Hardening and release
 
-- [ ] Protocol fuzzing and malformed-manifest corpus
+- [x] Property tests over every network-facing decoder (arbitrary and mutated input)
+- [ ] Continuous fuzzing and a malformed-manifest corpus
 - [ ] Threat-model review and external security audit
 - [ ] Large-file, low-disk, network-roaming and power-loss tests
 - [ ] Signed/reproducible builds and secure updater

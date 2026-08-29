@@ -19,6 +19,12 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 - Chunk sender/receiver session with resume over a certificate-pinned QUIC loopback harness
 - Desktop runtime (`nearo-runtime`): persistent device and QUIC identity, trusted-peer store, QR/link pairing with a single-use pairing window, mDNS presence, offer prompts, and cancellation
 - Tauri command and `nearo://state` event bridge backed by that runtime, with a native file picker
+- IPv4 listener and candidates, so a Windows peer is reachable (a `[::]` socket refuses IPv4 there)
+- One transfer slot claimed atomically; cancelling releases it and keeps `.part` staging for a resume
+- Bounded inbound connections, bounded file handles, free-space check, and manifest size caps
+- Colliding destinations land as `name (2).ext`; a resume keeps the original name
+- Revoke UI and a shared verification code shown on both devices
+- Property tests over `decode_control` and `decode_pairing_payload`, including single-byte mutation
 - No product mock device, static pairing token, random progress, fake speed, or simulated success path
 
 ## Blocking release gates
@@ -26,10 +32,11 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 This codebase is not yet a distributable production app. Do not publish the static UI as a file-transfer product: browsers cannot provide the required mDNS, QUIC, secure file handles, or background lifecycle.
 
 - Complete a two-machine macOS ↔ Windows run and an external review of the desktop runtime
-- Add macOS Local Network and Windows Firewall permission onboarding
-- Add folder transfers, a revoke UI for trusted devices, and a pause control
-- Show the shared verification code on both devices during first pairing
-- Add disk-quota reservation, low-disk pausing, and bounded concurrent chunk streams to the transfer session
+- Add Windows Firewall permission onboarding
+- Add folder transfers, a pause control, and low-disk pausing mid-transfer
+- Move the device and QUIC private keys into Keychain, DPAPI, and Android Keystore
+- Add redacted diagnostic logging; today a failure reports only a user-facing sentence
+- Add bounded concurrent chunk streams for throughput on fast links
 - Move the device private key from its file-backed development store into Keychain, DPAPI, and Android Keystore, and add a trusted-peer store with revocation
 - Add platform permission flows, code signing, notarization, signed updates, and crash-log redaction
 - Complete two-device LAN, fault-injection, large-file, low-disk, resume, accessibility, and supported-OS test matrices
@@ -37,6 +44,18 @@ This codebase is not yet a distributable production app. Do not publish the stat
 - Build the Swift/Kotlin mobile shells and verify iOS/Android lifecycle constraints
 
 Deployment should begin only after the relevant platform release gates above are green. A static web deploy is useful for visual review only and must keep all transfer actions disabled.
+
+## What this release cannot do alone
+
+These gates need something outside the repository and are listed so nobody mistakes
+the current state for a shipped product:
+
+| Gate | Blocked on |
+|---|---|
+| Code signing, notarization, signed updates | An Apple Developer ID and a Windows code-signing certificate |
+| Two-machine and 4×4 platform matrix runs | Physical macOS, Windows, iOS, and Android devices |
+| External security review and threat model sign-off | People outside this repository |
+| iOS and Android transfer support | The Phase 2 Swift and Kotlin shells |
 
 ## Manual two-machine LAN check
 

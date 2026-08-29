@@ -8,6 +8,12 @@ use crate::{
 };
 
 pub const CHUNK_SIZE_DEFAULT: u32 = 4 * 1024 * 1024;
+/// Matches the transport's chunk-frame ceiling; a larger value could never be sent.
+pub const CHUNK_SIZE_MAX: u32 = 16 * 1024 * 1024;
+/// Bounds the work a single offer can create before the user has seen it.
+pub const MAX_FILES_PER_TRANSFER: usize = 10_000;
+/// One file cannot need more chunks than this at the smallest useful chunk size.
+pub const MAX_CHUNKS_PER_FILE: usize = 1_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceDescriptor {
@@ -45,6 +51,12 @@ impl FileManifest {
         if self.chunk_size == 0 {
             return Err(ManifestError::ZeroChunkSize);
         }
+        if self.chunk_size > CHUNK_SIZE_MAX {
+            return Err(ManifestError::ChunkSizeTooLarge(self.chunk_size));
+        }
+        if self.chunks.len() > MAX_CHUNKS_PER_FILE {
+            return Err(ManifestError::TooManyChunks);
+        }
 
         let mut expected_offset = 0_u64;
         for (expected_index, chunk) in self.chunks.iter().enumerate() {
@@ -52,6 +64,9 @@ impl FileManifest {
                 return Err(ManifestError::NonContiguousChunkIndex);
             }
             if chunk.offset != expected_offset || chunk.length == 0 {
+                return Err(ManifestError::InvalidChunkLayout);
+            }
+            if chunk.length > self.chunk_size {
                 return Err(ManifestError::InvalidChunkLayout);
             }
             validate_hex_digest("blake3", &chunk.blake3, 64)?;
@@ -149,6 +164,9 @@ impl TransferManifest {
         if self.files.is_empty() {
             return Err(ManifestError::EmptyTransfer);
         }
+        if self.files.len() > MAX_FILES_PER_TRANSFER {
+            return Err(ManifestError::TooManyFiles(self.files.len()));
+        }
         let mut seen_paths = std::collections::HashSet::with_capacity(self.files.len());
         let mut seen_ids = std::collections::HashSet::with_capacity(self.files.len());
         for file in &self.files {
@@ -212,6 +230,12 @@ pub enum ManifestError {
     InvalidDigest(&'static str),
     #[error("chunk size cannot be zero")]
     ZeroChunkSize,
+    #[error("chunk size {0} exceeds the transport limit")]
+    ChunkSizeTooLarge(u32),
+    #[error("file declares more chunks than the protocol allows")]
+    TooManyChunks,
+    #[error("transfer declares {0} files, more than the protocol allows")]
+    TooManyFiles(usize),
     #[error("chunk indexes must be contiguous")]
     NonContiguousChunkIndex,
     #[error("chunk offsets and lengths do not cover the file exactly")]
@@ -245,5 +269,38 @@ mod tests {
     #[test]
     fn accepts_nested_relative_path() {
         assert_eq!(validate_relative_path("photos/2026/image.jpg"), Ok(()));
+    }
+
+    fn file_manifest(chunk_size: u32, chunk_length: u32) -> FileManifest {
+        FileManifest {
+            id: Uuid::now_v7(),
+            relative_path: "payload.bin".into(),
+            size: u64::from(chunk_length),
+            media_type: None,
+            sha256: "a".repeat(64),
+            chunk_size,
+            chunks: vec![ChunkDigest {
+                index: 0,
+                offset: 0,
+                length: chunk_length,
+                blake3: "b".repeat(64),
+            }],
+        }
+    }
+
+    #[test]
+    fn rejects_a_chunk_size_the_transport_could_never_carry() {
+        assert!(matches!(
+            file_manifest(CHUNK_SIZE_MAX + 1, 1).validate(),
+            Err(ManifestError::ChunkSizeTooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_a_chunk_longer_than_the_declared_chunk_size() {
+        assert!(matches!(
+            file_manifest(8, 9).validate(),
+            Err(ManifestError::InvalidChunkLayout)
+        ));
     }
 }

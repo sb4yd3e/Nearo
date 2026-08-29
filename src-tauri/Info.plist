@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Nearo ค้นหาอุปกรณ์ที่จับคู่ไว้บนเครือข่ายเดียวกัน เพื่อส่งไฟล์ตรงถึงกันโดยไม่ผ่านเซิร์ฟเวอร์</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nearo._udp</string>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Nearo ใช้กล้องเพื่อสแกน QR สำหรับจับคู่อุปกรณ์เท่านั้น</string>
+</dict>
+</plist>

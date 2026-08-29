@@ -25,6 +25,7 @@ interface NearoNativeBridge {
   acceptOffer(input: { offerId: string }): Promise<void>;
   declineOffer(input: { offerId: string }): Promise<void>;
   cancelTransfer(input: { transferId: string }): Promise<void>;
+  forgetPeer(input: { peerId: string }): Promise<void>;
 }
 ```
 
@@ -51,6 +52,10 @@ interface NearoState {
     platform?: string;
     route?: string;
     online: boolean;
+    // Short code derived from the peer's device key and pinned certificate.
+    // Both devices display the same value, so two people can confirm the pairing.
+    // Absent for a peer that was only confirmed as a sender.
+    verificationCode?: string;
   }>;
   pairing: null | {
     // Short code both devices display so two people can confirm the same pairing.
@@ -124,6 +129,14 @@ A device confirmed only as a sender is trusted to send, not to receive: this
 device never saw its certificate, so `sendFiles` to it is refused until the user
 scans that device's own QR.
 
+`forgetPeer` revokes a pairing. The peer must scan fresh pairing material before
+it can offer files again.
+
+`runtime.status` is `"ready"` normally and `"ready-without-discovery"` when the
+network offers no usable multicast. Transfers still work in that state, because
+pairing material carries the peer's addresses; only nearby discovery is lost.
+
 ## Tauri command mapping
 
-When using Tauri, the UI automatically maps the methods above to commands named `nearo_initialize`, `nearo_get_state`, `nearo_pick_files`, `nearo_refresh_peers`, `nearo_refresh_pairing`, `nearo_pair`, `nearo_send_files`, `nearo_update_settings`, `nearo_accept_offer`, `nearo_decline_offer`, `nearo_cancel_transfer`, and `nearo_release_files`. State changes are consumed from the `nearo://state` event.
+When using Tauri, the UI automatically maps the methods above to commands named `nearo_initialize`, `nearo_get_state`, `nearo_pick_files`, `nearo_refresh_peers`, `nearo_refresh_pairing`, `nearo_pair`, `nearo_send_files`, `nearo_update_settings`, `nearo_accept_offer`, `nearo_decline_offer`, `nearo_cancel_transfer`, `nearo_release_files`,
+and `nearo_forget_peer`. State changes are consumed from the `nearo://state` event.

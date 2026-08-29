@@ -56,6 +56,9 @@ pub struct PeerState {
     pub platform: Option<String>,
     pub route: Option<String>,
     pub online: bool,
+    /// Short code derived from the peer's keys. Both devices show the same value,
+    /// so two people can confirm they paired with each other.
+    pub verification_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -169,6 +172,12 @@ pub struct OfferIdRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PeerIdRequest {
+    pub peer_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct TransferIdRequest {
     pub transfer_id: String,
 }
@@ -218,6 +227,8 @@ pub trait NearoBridge: Send + Sync {
     async fn accept_offer(&self, request: OfferIdRequest) -> Result<(), BridgeError>;
     async fn decline_offer(&self, request: OfferIdRequest) -> Result<(), BridgeError>;
     async fn cancel_transfer(&self, request: TransferIdRequest) -> Result<(), BridgeError>;
+    /// Revokes a pairing. The peer must scan a fresh QR before it can send again.
+    async fn forget_peer(&self, request: PeerIdRequest) -> Result<(), BridgeError>;
 }
 
 #[cfg(test)]

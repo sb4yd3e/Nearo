@@ -8,8 +8,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use nearo_bridge::{
-    NearoBridge, OfferIdRequest, PairRequest, Platform, SendFilesRequest, TransferStatus,
-    UpdateSettingsRequest,
+    NearoBridge, OfferIdRequest, PairRequest, Platform, SendFilesRequest, TransferIdRequest,
+    TransferStatus, UpdateSettingsRequest,
 };
 use nearo_runtime::{FilePicker, NearoRuntime, RuntimeConfig};
 use tokio::time::{sleep, timeout};
@@ -459,4 +459,162 @@ async fn devices_discover_each_other_over_mdns() {
     })
     .await
     .expect("the paired device is discovered over mDNS");
+}
+
+/// Waits until the device reports a transfer and returns its id.
+async fn active_transfer_id(device: &Device) -> String {
+    timeout(DEADLINE, async {
+        loop {
+            if let Some(transfer) = device.runtime.state().await.expect("state").transfer {
+                return transfer.id;
+            }
+            sleep(SETTLE).await;
+        }
+    })
+    .await
+    .expect("a transfer starts")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_frees_the_transfer_slot() {
+    let (_source, source_path) = payload_file(b"never accepted");
+    let receiver = device("Receiver", Vec::new()).await;
+    let sender = device("Sender", vec![source_path]).await;
+    go_quiet(&receiver, "Receiver").await;
+    go_quiet(&sender, "Sender").await;
+
+    let payload = pairing_payload(&receiver).await;
+    sender
+        .runtime
+        .pair(PairRequest::Payload { payload })
+        .await
+        .expect("pairing succeeds");
+
+    // The receiver never answers, so the sender sits in awaiting_acceptance.
+    send_all(&sender).await;
+    let transfer_id = active_transfer_id(&sender).await;
+    sender
+        .runtime
+        .cancel_transfer(TransferIdRequest {
+            transfer_id: transfer_id.clone(),
+        })
+        .await
+        .expect("cancel");
+    wait_for_status(&sender, TransferStatus::Cancelled).await;
+
+    // The slot must be free again, or the device is stuck until it restarts.
+    send_all(&sender).await;
+    let second = active_transfer_id(&sender).await;
+    assert_ne!(second, transfer_id, "a new transfer claims the slot");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_receive_keeps_its_staging_and_resumes() {
+    // Large enough that the transfer is still running when the cancel lands.
+    let bytes: Vec<u8> = (0..64_u32 * 1024 * 1024)
+        .map(|index| index.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    let (_source, source_path) = payload_file(&bytes);
+
+    let receiver = device("Receiver", Vec::new()).await;
+    let sender = device("Sender", vec![source_path]).await;
+    go_quiet(&receiver, "Receiver").await;
+    go_quiet(&sender, "Sender").await;
+    let payload = pairing_payload(&receiver).await;
+    sender
+        .runtime
+        .pair(PairRequest::Payload { payload })
+        .await
+        .expect("pairing succeeds");
+
+    let accepting = tokio::spawn({
+        let runtime = Arc::clone(&receiver.runtime);
+        async move { accept_first_offer(&runtime).await }
+    });
+    send_all(&sender).await;
+    accepting.await.expect("offer accepted");
+
+    // Cancel on the receiving side once bytes have actually been committed.
+    let transfer_id = timeout(DEADLINE, async {
+        loop {
+            let state = receiver.runtime.state().await.expect("state");
+            if let Some(transfer) = state
+                .transfer
+                .filter(|t| t.bytes_confirmed > 0 && t.bytes_confirmed < t.total_bytes)
+            {
+                return transfer.id;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("partial progress is observed");
+
+    receiver
+        .runtime
+        .cancel_transfer(TransferIdRequest {
+            transfer_id: transfer_id.clone(),
+        })
+        .await
+        .expect("cancel");
+    wait_for_status(&receiver, TransferStatus::Cancelled).await;
+
+    assert!(
+        !receiver.downloads.path().join("holiday.bin").exists(),
+        "a cancelled transfer publishes nothing"
+    );
+    let staging = receiver.downloads.path().join("holiday.bin.nearopart");
+    assert!(staging.exists(), "the .part staging must survive a cancel");
+
+    // Resuming: the receiver is already trusted, so a second offer goes through.
+    let accepting = tokio::spawn({
+        let runtime = Arc::clone(&receiver.runtime);
+        async move { accept_first_offer(&runtime).await }
+    });
+    send_all(&sender).await;
+    accepting.await.expect("second offer accepted");
+    wait_for_status(&receiver, TransferStatus::Completed).await;
+
+    assert_eq!(
+        std::fs::read(receiver.downloads.path().join("holiday.bin")).expect("published"),
+        bytes,
+        "the resumed file must be byte-identical to the source"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renaming_the_device_reissues_the_pairing_bundle() {
+    let device = device("Before", Vec::new()).await;
+    device.runtime.refresh_pairing().await.expect("pairing");
+    let before = device
+        .runtime
+        .state()
+        .await
+        .expect("state")
+        .pairing
+        .expect("pairing");
+
+    // Exercises the settings path while pairing material is live: the advertised
+    // name is inside the signed bundle, so it has to be rebuilt.
+    device
+        .runtime
+        .update_settings(UpdateSettingsRequest {
+            name: "After".into(),
+            discoverable: false,
+            require_acceptance: true,
+        })
+        .await
+        .expect("settings saved");
+
+    let state = device.runtime.state().await.expect("state");
+    assert_eq!(state.device.name, "After");
+    let after = state.pairing.expect("pairing still offered");
+    assert_ne!(
+        after.payload, before.payload,
+        "the bundle must carry the new name"
+    );
+    assert_eq!(
+        after.code, before.code,
+        "the verification code follows the keys, not the name"
+    );
 }

@@ -40,6 +40,8 @@ LAN QUIC ─ P2P Wi-Fi ─ ICE/WebRTC ─ optional relay
 - Transfer session ส่ง/รับ chunk จริงบน QUIC พร้อม resume (ทดสอบ end-to-end บน loopback)
 - Desktop runtime จริง: persistent device + QUIC identity, trusted-peer store, pairing window ใช้ได้ครั้งเดียว, mDNS presence, ถามก่อนรับ, ยกเลิกได้
 - Tauri command + `nearo://state` event ต่อกับ runtime นั้น พร้อม native file picker
+- ยกเลิกการจับคู่ได้ พร้อมรหัสยืนยันอุปกรณ์ที่ตรงกันทั้งสองเครื่อง
+- ยกเลิกกลางคันแล้วส่งใหม่ resume ต่อจากเดิม, ตรวจพื้นที่ว่างก่อนรับ, ไฟล์ชื่อซ้ำไม่ทับของเดิม
 - Typed Rust bridge contract สำหรับ platform shell
 - UI ส่ง/รับแบบ flat minimal รองรับ QR scanner และ manual pairing
 - UI fail closed: ไม่มีอุปกรณ์, token, progress, speed หรือผลสำเร็จจำลอง

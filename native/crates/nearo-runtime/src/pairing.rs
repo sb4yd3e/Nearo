@@ -76,7 +76,12 @@ pub fn discovery_id(identity_key: &str) -> String {
 }
 
 fn candidates(port: u16) -> Vec<PairingCandidate> {
-    let mut addresses: Vec<IpAddr> = local_addresses();
+    // IPv4 only: the listener binds 0.0.0.0 because a `[::]` socket refuses IPv4
+    // on Windows, where IPV6_V6ONLY defaults on. Direct IPv6 is a Phase 3 route.
+    let mut addresses: Vec<IpAddr> = local_addresses()
+        .into_iter()
+        .filter(IpAddr::is_ipv4)
+        .collect();
     // Keep loopback last so two instances on one machine can pair for testing
     // without ever being preferred over a real LAN address.
     addresses.push(IpAddr::V4(Ipv4Addr::LOCALHOST));

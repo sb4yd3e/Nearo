@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use nearo_bridge::{
-    BridgeError, DeviceState, NearoBridge, NearoState, OfferIdRequest, PairRequest, Platform,
-    ReleaseFilesRequest, RuntimeState, SelectedFile, SendFilesRequest, TransferIdRequest,
+    BridgeError, DeviceState, NearoBridge, NearoState, OfferIdRequest, PairRequest, PeerIdRequest,
+    Platform, ReleaseFilesRequest, RuntimeState, SelectedFile, SendFilesRequest, TransferIdRequest,
     UpdateSettingsRequest,
 };
 use tauri::Manager;
@@ -182,6 +182,14 @@ async fn nearo_decline_offer(app: App<'_>, offer_id: String) -> Result<(), Strin
 }
 
 #[tauri::command]
+async fn nearo_forget_peer(app: App<'_>, peer_id: String) -> Result<(), String> {
+    app.get()?
+        .forget_peer(PeerIdRequest { peer_id })
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
 async fn nearo_cancel_transfer(app: App<'_>, transfer_id: String) -> Result<(), String> {
     app.get()?
         .cancel_transfer(TransferIdRequest { transfer_id })
@@ -230,6 +238,7 @@ pub fn run() {
             nearo_accept_offer,
             nearo_decline_offer,
             nearo_cancel_transfer,
+            nearo_forget_peer,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Nearo");

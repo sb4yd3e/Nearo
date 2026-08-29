@@ -60,11 +60,15 @@ Key modules:
   `NEARO_DOWNLOAD_DIR` override the directories, so two instances can run side by side.
 - `tauri.conf.json` — product name, version, window, CSP, bundle targets
 - `capabilities/default.json` — Tauri permission set
+- `Info.plist` — macOS usage descriptions: Local Network, the `_nearo._udp` Bonjour
+  service, and the camera used by the QR scanner
 - `gen/android/` — generated Android project
 
 ## Tests
 
 - Unit tests live beside their modules (`#[cfg(test)]`)
+- `native/crates/nearo-protocol/tests/decoder_properties.rs` — property tests over every
+  network-facing decoder
 - `native/crates/nearo-transport/tests/quic_transfer.rs` — end-to-end QUIC transfer and resume
 - `native/crates/nearo-runtime/tests/lan_transfer.rs` — two full runtimes pairing and
   transferring through the bridge; `-- --ignored` adds a real mDNS discovery check
