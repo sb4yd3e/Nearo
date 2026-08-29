@@ -443,6 +443,8 @@ function updatePairingTimer() {
   if (!Number.isFinite(expiresAt)) { $('#pairTimer').textContent = '--:--'; return; }
   const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
   $('#pairTimer').textContent = remaining ? `${Math.floor(remaining / 60).toString().padStart(2, '0')}:${(remaining % 60).toString().padStart(2, '0')}` : 'หมดอายุ';
+  // An expired bundle must stop being offered for scanning, not just count to zero.
+  if (!remaining && !$('#pairingCard').hidden) renderPairing();
 }
 
 setInterval(updatePairingTimer, 1000);
@@ -455,17 +457,17 @@ async function initialize() {
     if (typeof bridgeApi.subscribe === 'function') {
       const subscription = await bridgeApi.subscribe((snapshot) => {
         try { state = normalizeState(snapshot); render(); }
-        catch (error) { setRuntimeBanner('error', safeText(error.message, 512)); }
+        catch (error) { setRuntimeBanner('error', safeText(error?.message || error, 512)); }
       });
       if (typeof subscription === 'function') addEventListener('beforeunload', subscription, { once: true });
     } else {
       addEventListener('nearo:state', (event) => {
         try { state = normalizeState(event.detail); render(); }
-        catch (error) { setRuntimeBanner('error', safeText(error.message, 512)); }
+        catch (error) { setRuntimeBanner('error', safeText(error?.message || error, 512)); }
       });
     }
   } catch (error) {
-    state = { runtime: { ready: false, error: safeText(error.message, 512) }, device: {}, peers: [], pairing: null, incomingOffers: [], transfer: null };
+    state = normalizeState({ runtime: { ready: false, error: safeText(error?.message || error, 512) } });
     render();
   }
 }

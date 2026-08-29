@@ -1,6 +1,6 @@
 [package]
 name = "nearo-app"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 description = "Direct, verified cross-platform file transfer"
 authors = ["Nearo contributors"]
 edition = "2024"

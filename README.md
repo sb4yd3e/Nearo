@@ -35,6 +35,9 @@ LAN QUIC ─ P2P Wi-Fi ─ ICE/WebRTC ─ optional relay
 - Route planner และ direct-first relay fallback
 - mDNS discovery wrapper
 - Certificate-pinned QUIC และ framed control/chunk transport
+- Persistent Ed25519 device identity พร้อม signed pairing bundle และ signed transfer manifest
+- Disk-backed receiver: `.part`, committed-chunk bitmap ที่ resume ได้ และ atomic rename หลัง SHA-256 ตรง
+- Transfer session ส่ง/รับ chunk จริงบน QUIC พร้อม resume (ทดสอบ end-to-end บน loopback)
 - Typed Rust bridge contract สำหรับ platform shell
 - UI ส่ง/รับแบบ flat minimal รองรับ QR scanner และ manual pairing
 - UI fail closed: ไม่มีอุปกรณ์, token, progress, speed หรือผลสำเร็จจำลอง

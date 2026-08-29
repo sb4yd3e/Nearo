@@ -83,6 +83,7 @@ impl HybridConnector {
 
         let (winner_tx, mut winner_rx) = mpsc::channel(1);
         let mut attempts = JoinSet::new();
+        let mut longest_delay = Duration::ZERO;
         for (index, ranked_candidate) in ranked.into_iter().enumerate() {
             let Some((_, adapter)) = candidates
                 .iter()
@@ -100,6 +101,7 @@ impl HybridConnector {
             } else {
                 self.relay_fallback_delay
             };
+            longest_delay = longest_delay.max(delay);
             attempts.spawn(async move {
                 tokio::time::sleep(delay).await;
                 if let Ok(Ok(connection)) = timeout(connect_timeout, adapter.connect(&peer)).await {
@@ -109,7 +111,11 @@ impl HybridConnector {
         }
         drop(winner_tx);
 
-        let winner = timeout(self.connect_timeout, winner_rx.recv())
+        // Every attempt already carries its own connect timeout; the overall
+        // budget must also cover the stagger and relay-fallback delays, or a
+        // viable late route is cancelled before it is given its full attempt.
+        let overall_timeout = self.connect_timeout.saturating_add(longest_delay);
+        let winner = timeout(overall_timeout, winner_rx.recv())
             .await
             .map_err(|_| HybridConnectorError::ConnectTimeout)?
             .ok_or(HybridConnectorError::AllRoutesFailed)?;

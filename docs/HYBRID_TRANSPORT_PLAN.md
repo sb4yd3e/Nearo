@@ -111,7 +111,11 @@ Route migration requirements:
 5. Display a short authentication phrase derived from both public keys.
 6. Persist trust only after both users confirm.
 
-The current foundation validates bundle expiry and certificate fingerprint. Device-key persistence, bundle signatures and trust-store revocation are the next security milestone.
+The current foundation persists an Ed25519 device identity, signs the `PairingBundle`
+and `TransferManifest` under separate domain separators, and validates bundle expiry,
+certificate fingerprint and signature before any address or key is trusted. Moving the
+private key into Keychain/Keystore/DPAPI and adding trust-store revocation are the next
+security milestones.
 
 ### Returning peers
 
@@ -224,10 +228,18 @@ Relay service requirements:
 - [x] mDNS advertise/browse wrapper
 - [x] Certificate-pinned QUIC loopback connection
 - [x] Transport-independent control/chunk framing
-- [ ] Persistent Ed25519 identity and signed pairing bundles
-- [ ] Disk-backed receiver and resumable bitmap
+- [x] Persistent Ed25519 identity and signed pairing bundles
+- [x] Disk-backed receiver, resumable bitmap and atomic finalization
+- [x] Chunk sender/receiver session over the framed transport
+- [ ] Multi-gigabyte and constant-memory profiling on physical hardware
 
 Exit criterion: two native integration harnesses transfer a multi-gigabyte file over loopback/LAN with constant memory, resume after termination, and produce matching SHA-256.
+
+Current evidence: `native/crates/nearo-transport/tests/quic_transfer.rs` transfers an
+8 MiB file over a certificate-pinned QUIC loopback connection, drops the connection
+mid-transfer, resumes from the committed-chunk bitmap on a fresh connection, and
+verifies the published file byte for byte. Multi-gigabyte volume and memory-ceiling
+measurements are still outstanding.
 
 ### Phase 1 — Desktop LAN MVP
 
@@ -294,8 +306,11 @@ Exit criterion: no unresolved critical/high security finding and all release com
 
 ## 14. Immediate next implementation slice
 
-1. Add persistent Ed25519 identity and sign `PairingBundle`/`TransferManifest`.
-2. Implement disk-backed `TransferReceiver` with `.part`, quota reservation and atomic rename.
-3. Implement file sender over QUIC uni-streams with bounded concurrent chunks.
+1. ~~Add persistent Ed25519 identity and sign `PairingBundle`/`TransferManifest`.~~ Done.
+2. ~~Implement disk-backed `TransferReceiver` with `.part` staging and atomic rename.~~ Done; quota reservation is still outstanding.
+3. ~~Implement the file sender over the framed QUIC transport.~~ Done on a single bidirectional stream; bounded concurrent uni-streams are still outstanding.
 4. Implement the `nearo-bridge` trait in the macOS/Windows desktop shell.
 5. Run the first two-machine macOS LAN transfer through the real UI bridge.
+
+Items 4 and 5 remain the release gate for enabling transfer actions in the shipped
+shell; until they land, the Tauri commands stay fail-closed.

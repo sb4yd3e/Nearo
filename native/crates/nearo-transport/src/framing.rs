@@ -44,18 +44,30 @@ pub async fn write_chunk(
     Ok(())
 }
 
-pub async fn read_chunk(
+/// Reads the payload announced by an already-decoded [`ChunkHeader`].
+///
+/// Callers that know the negotiated chunk size should bound `encoded_length`
+/// against it before calling; this only enforces the absolute frame ceiling.
+pub async fn read_chunk_payload(
     reader: &mut (impl AsyncRead + Unpin),
-) -> Result<(ChunkHeader, Vec<u8>), FramingError> {
-    let ControlMessage::ChunkReady(header) = read_control(reader).await? else {
-        return Err(FramingError::ExpectedChunkHeader);
-    };
+    header: &ChunkHeader,
+) -> Result<Vec<u8>, FramingError> {
     let length = header.encoded_length as usize;
     if length > MAX_CHUNK_FRAME_BYTES {
         return Err(FramingError::FrameTooLarge(length));
     }
     let mut bytes = vec![0_u8; length];
     reader.read_exact(&mut bytes).await?;
+    Ok(bytes)
+}
+
+pub async fn read_chunk(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> Result<(ChunkHeader, Vec<u8>), FramingError> {
+    let ControlMessage::ChunkReady(header) = read_control(reader).await? else {
+        return Err(FramingError::ExpectedChunkHeader);
+    };
+    let bytes = read_chunk_payload(reader, &header).await?;
     Ok((header, bytes))
 }
 

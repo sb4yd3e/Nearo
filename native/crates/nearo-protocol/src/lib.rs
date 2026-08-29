@@ -1,11 +1,16 @@
 //! Versioned control protocol and integrity primitives shared by every Nearo transport.
 
 mod hashing;
+mod identity;
 mod manifest;
 mod signaling;
 mod wire;
 
 pub use hashing::{IntegrityError, VerificationReport, build_file_manifest, verify_file};
+pub use identity::{
+    DOMAIN_PAIRING_BUNDLE, DOMAIN_TRANSFER_MANIFEST, DeviceIdentity, IdentityError,
+    default_identity_path, verify_signature,
+};
 pub use manifest::{
     CHUNK_SIZE_DEFAULT, ChunkDigest, DeviceDescriptor, FileManifest, ManifestError,
     TransferManifest,

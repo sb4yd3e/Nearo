@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{DeviceDescriptor, PROTOCOL_VERSION, TransferRoute};
+use crate::{
+    DOMAIN_PAIRING_BUNDLE, DeviceDescriptor, DeviceIdentity, PROTOCOL_VERSION, TransferRoute,
+    verify_signature,
+};
 
 const PAIRING_PREFIX: &str = "nearo://pair/v1/";
 const MAX_PAIRING_PAYLOAD_BYTES: usize = 64 * 1024;
@@ -38,31 +41,69 @@ pub struct PairingBundle {
     pub certificate_der_base64: String,
     pub certificate_sha256: String,
     pub candidates: Vec<PairingCandidate>,
+    /// Hex Ed25519 signature over every other field, made by `device.identity_key`.
+    pub signature: String,
+}
+
+/// Field order fixes the signed byte sequence; never reorder without a protocol bump.
+#[derive(Serialize)]
+struct PairingSigningView<'a> {
+    protocol_version: u16,
+    device: &'a DeviceDescriptor,
+    expires_at_unix_ms: u64,
+    nonce: &'a str,
+    certificate_sha256: &'a str,
+    candidates: &'a [PairingCandidate],
 }
 
 impl PairingBundle {
+    /// Builds a bundle signed by the local device identity.
+    ///
+    /// The certificate bytes are bound through `certificate_sha256`, which the
+    /// signature covers and [`PairingBundle::validate_at`] re-derives.
     pub fn new(
-        device: DeviceDescriptor,
+        identity: &DeviceIdentity,
+        display_name: impl Into<String>,
         expires_at_unix_ms: u64,
         nonce: String,
         certificate_der: &[u8],
         candidates: Vec<PairingCandidate>,
     ) -> Result<Self, PairingError> {
-        let bundle = Self {
+        let mut bundle = Self {
             protocol_version: PROTOCOL_VERSION,
-            device,
+            device: identity.descriptor(display_name),
             expires_at_unix_ms,
             nonce,
             certificate_der_base64: URL_SAFE_NO_PAD.encode(certificate_der),
             certificate_sha256: hex::encode(Sha256::digest(certificate_der)),
             candidates,
+            signature: String::new(),
         };
-        bundle.validate(0, false)?;
+        bundle.validate_structure(0, false)?;
+        bundle.signature = identity.sign(DOMAIN_PAIRING_BUNDLE, &bundle.signed_bytes()?);
         Ok(bundle)
     }
 
     pub fn validate_at(&self, now_unix_ms: u64) -> Result<(), PairingError> {
-        self.validate(now_unix_ms, true)
+        self.validate_structure(now_unix_ms, true)?;
+        verify_signature(
+            &self.device.identity_key,
+            DOMAIN_PAIRING_BUNDLE,
+            &self.signed_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| PairingError::InvalidSignature)
+    }
+
+    fn signed_bytes(&self) -> Result<Vec<u8>, PairingError> {
+        Ok(serde_json::to_vec(&PairingSigningView {
+            protocol_version: self.protocol_version,
+            device: &self.device,
+            expires_at_unix_ms: self.expires_at_unix_ms,
+            nonce: &self.nonce,
+            certificate_sha256: &self.certificate_sha256,
+            candidates: &self.candidates,
+        })?)
     }
 
     pub fn certificate_der(&self) -> Result<Vec<u8>, PairingError> {
@@ -73,7 +114,7 @@ impl PairingBundle {
         Ok(certificate)
     }
 
-    fn validate(&self, now_unix_ms: u64, check_expiry: bool) -> Result<(), PairingError> {
+    fn validate_structure(&self, now_unix_ms: u64, check_expiry: bool) -> Result<(), PairingError> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(PairingError::UnsupportedProtocol(self.protocol_version));
         }
@@ -157,6 +198,8 @@ pub enum PairingError {
     InvalidCertificateSize(usize),
     #[error("certificate does not match its pinned SHA-256 fingerprint")]
     CertificateFingerprintMismatch,
+    #[error("pairing bundle signature is not valid for the advertised device key")]
+    InvalidSignature,
     #[error("invalid base64 in pairing payload: {0}")]
     Base64(#[from] base64::DecodeError),
     #[error("invalid JSON in pairing payload: {0}")]
@@ -166,15 +209,11 @@ pub enum PairingError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
-    fn bundle(expires_at: u64) -> PairingBundle {
+    fn bundle_signed_by(identity: &DeviceIdentity, expires_at: u64) -> PairingBundle {
         PairingBundle::new(
-            DeviceDescriptor {
-                id: Uuid::now_v7(),
-                display_name: "Test device".to_owned(),
-                identity_key: "ab".repeat(32),
-            },
+            identity,
+            "Test device",
             expires_at,
             "0123456789abcdef".to_owned(),
             b"test certificate",
@@ -187,12 +226,51 @@ mod tests {
         .expect("bundle")
     }
 
+    fn bundle(expires_at: u64) -> PairingBundle {
+        bundle_signed_by(&DeviceIdentity::generate().expect("identity"), expires_at)
+    }
+
     #[test]
     fn pairing_payload_round_trips() {
         let original = bundle(2_000);
         let encoded = encode_pairing_payload(&original, 1_000).expect("encode");
         let decoded = decode_pairing_payload(&encoded, 1_000).expect("decode");
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn tampered_candidates_break_the_signature() {
+        let mut tampered = bundle(2_000);
+        tampered.candidates[0].address = "10.0.0.9:1".parse().expect("address");
+
+        assert!(matches!(
+            tampered.validate_at(1_000),
+            Err(PairingError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn a_swapped_device_key_breaks_the_signature() {
+        let mut forged = bundle(2_000);
+        forged.device.identity_key = DeviceIdentity::generate()
+            .expect("identity")
+            .public_key_hex();
+
+        assert!(matches!(
+            forged.validate_at(1_000),
+            Err(PairingError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn a_swapped_certificate_breaks_the_pin() {
+        let mut swapped = bundle(2_000);
+        swapped.certificate_der_base64 = URL_SAFE_NO_PAD.encode(b"attacker certificate");
+
+        assert!(matches!(
+            swapped.validate_at(1_000),
+            Err(PairingError::CertificateFingerprintMismatch)
+        ));
     }
 
     #[test]

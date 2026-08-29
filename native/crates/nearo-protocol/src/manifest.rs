@@ -3,7 +3,9 @@ use std::path::{Component, Path};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::PROTOCOL_VERSION;
+use crate::{
+    DOMAIN_TRANSFER_MANIFEST, DeviceIdentity, PROTOCOL_VERSION, identity::verify_signature,
+};
 
 pub const CHUNK_SIZE_DEFAULT: u32 = 4 * 1024 * 1024;
 
@@ -73,35 +75,92 @@ pub struct TransferManifest {
     pub created_at_unix_ms: u64,
     pub total_bytes: u64,
     pub files: Vec<FileManifest>,
+    /// Hex Ed25519 signature over every other field, made by `sender.identity_key`.
+    pub signature: String,
+}
+
+/// Field order fixes the signed byte sequence; never reorder without a protocol bump.
+#[derive(Serialize)]
+struct ManifestSigningView<'a> {
+    protocol_version: u16,
+    session_id: Uuid,
+    sender: &'a DeviceDescriptor,
+    created_at_unix_ms: u64,
+    total_bytes: u64,
+    files: &'a [FileManifest],
 }
 
 impl TransferManifest {
-    #[must_use]
+    /// Builds a manifest signed by the local device identity.
     pub fn new(
-        sender: DeviceDescriptor,
+        identity: &DeviceIdentity,
+        display_name: impl Into<String>,
         created_at_unix_ms: u64,
         files: Vec<FileManifest>,
-    ) -> Self {
-        let total_bytes = files.iter().map(|file| file.size).sum();
-        Self {
+    ) -> Result<Self, ManifestError> {
+        let total_bytes = files.iter().try_fold(0_u64, |sum, file| {
+            sum.checked_add(file.size)
+                .ok_or(ManifestError::TotalSizeOverflow)
+        })?;
+        let mut manifest = Self {
             protocol_version: PROTOCOL_VERSION,
             session_id: Uuid::now_v7(),
-            sender,
+            sender: identity.descriptor(display_name),
             created_at_unix_ms,
             total_bytes,
             files,
-        }
+            signature: String::new(),
+        };
+        manifest.validate_structure()?;
+        manifest.signature = identity.sign(DOMAIN_TRANSFER_MANIFEST, &manifest.signed_bytes()?);
+        Ok(manifest)
     }
 
+    /// Validates layout and proves the manifest was signed by `sender.identity_key`.
+    ///
+    /// Callers must separately check that the key belongs to a trusted peer.
     pub fn validate(&self) -> Result<(), ManifestError> {
+        self.validate_structure()?;
+        verify_signature(
+            &self.sender.identity_key,
+            DOMAIN_TRANSFER_MANIFEST,
+            &self.signed_bytes()?,
+            &self.signature,
+        )
+        .map_err(|_| ManifestError::InvalidSignature)
+    }
+
+    fn signed_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        serde_json::to_vec(&ManifestSigningView {
+            protocol_version: self.protocol_version,
+            session_id: self.session_id,
+            sender: &self.sender,
+            created_at_unix_ms: self.created_at_unix_ms,
+            total_bytes: self.total_bytes,
+            files: &self.files,
+        })
+        .map_err(|_| ManifestError::UnserializableManifest)
+    }
+
+    fn validate_structure(&self) -> Result<(), ManifestError> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(ManifestError::UnsupportedProtocol(self.protocol_version));
         }
         if self.files.is_empty() {
             return Err(ManifestError::EmptyTransfer);
         }
+        let mut seen_paths = std::collections::HashSet::with_capacity(self.files.len());
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.files.len());
         for file in &self.files {
             file.validate()?;
+            if !seen_paths.insert(file.relative_path.as_str()) {
+                return Err(ManifestError::DuplicateRelativePath(
+                    file.relative_path.clone(),
+                ));
+            }
+            if !seen_ids.insert(file.id) {
+                return Err(ManifestError::DuplicateFileId);
+            }
         }
         let calculated = self.files.iter().try_fold(0_u64, |sum, file| {
             sum.checked_add(file.size)
@@ -161,6 +220,14 @@ pub enum ManifestError {
     TotalSizeOverflow,
     #[error("manifest total size does not equal the sum of file sizes")]
     TotalSizeMismatch,
+    #[error("manifest lists the same relative path twice: {0}")]
+    DuplicateRelativePath(String),
+    #[error("manifest lists the same file id twice")]
+    DuplicateFileId,
+    #[error("manifest signature is not valid for the advertised sender key")]
+    InvalidSignature,
+    #[error("manifest could not be serialized for signing")]
+    UnserializableManifest,
 }
 
 #[cfg(test)]
