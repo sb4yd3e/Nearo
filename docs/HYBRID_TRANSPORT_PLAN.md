@@ -109,6 +109,10 @@ Route migration requirements:
 3. Exchange a short-lived `PairingBundle` by QR, clipboard, deep link or rendezvous.
 4. Verify bundle expiry, nonce, protocol version, certificate fingerprint and signature.
 5. Display a short authentication phrase derived from both public keys.
+   Implemented one way today: the receiver shows a code derived from its own device
+   key and certificate, and the sender shows the same value for that peer once it has
+   scanned the QR. A phrase derived from *both* keys still needs the sender's identity
+   to reach the receiver before the offer.
 6. Persist trust only after both users confirm.
 
 The current foundation persists an Ed25519 device identity, signs the `PairingBundle`
@@ -248,7 +252,7 @@ measurements are still outstanding.
 - [x] Trusted-device store, pairing window, and confirmation for unknown devices
 - [x] Cancel, resume, and atomic finalization
 - [x] Cancel keeps `.part` staging so the next send resumes from the bitmap
-- [x] Revoke UI for a trusted device, with the shared verification code
+- [x] Revoke UI for a trusted device, showing the code that peer displayed while pairing
 - [x] Free-space check before a transfer is staged
 - [x] macOS Local Network usage description and Bonjour service declaration
 - [ ] Pause and resume from the UI (cancel then re-send resumes today)

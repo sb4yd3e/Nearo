@@ -53,8 +53,9 @@ interface NearoState {
     route?: string;
     online: boolean;
     // Short code derived from the peer's device key and pinned certificate.
-    // Both devices display the same value, so two people can confirm the pairing.
-    // Absent for a peer that was only confirmed as a sender.
+    // It equals the `pairing.code` that peer shows on its own QR card, so the two
+    // users can compare them while pairing. Absent for a peer that was only
+    // confirmed as a sender, because this device never saw its certificate.
     verificationCode?: string;
   }>;
   pairing: null | {

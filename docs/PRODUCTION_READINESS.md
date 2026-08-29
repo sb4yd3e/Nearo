@@ -23,7 +23,7 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 - One transfer slot claimed atomically; cancelling releases it and keeps `.part` staging for a resume
 - Bounded inbound connections, bounded file handles, free-space check, and manifest size caps
 - Colliding destinations land as `name (2).ext`; a resume keeps the original name
-- Revoke UI and a shared verification code shown on both devices
+- Revoke UI, and a verification code both users can compare at pairing time: the receiver shows it on its QR card, the sender shows the same value for that peer
 - Property tests over `decode_control` and `decode_pairing_payload`, including single-byte mutation
 - No product mock device, static pairing token, random progress, fake speed, or simulated success path
 
