@@ -31,6 +31,8 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 - Folder transfers: the sender walks the chosen folder, skipping symlinks, and the
   receiver recreates the structure under the download directory
 - Resume after a cancel, from the UI
+- Receiver disk work runs on the blocking pool, and finalization verifies with a
+  single SHA-256 pass instead of re-hashing every chunk
 - No product mock device, static pairing token, random progress, fake speed, or simulated success path
 
 ## Blocking release gates
@@ -43,7 +45,10 @@ This codebase is not yet a distributable production app. Do not publish the stat
 - Add a true streaming pause (today: cancel keeps the staging and "ส่งต่อจากเดิม" resumes it)
 - Add low-disk pausing mid-transfer (free space is only checked before staging)
 - Move the device and QUIC private keys into Keychain, DPAPI, and Android Keystore
-- Add bounded concurrent chunk streams for throughput on fast links
+- Add bounded concurrent chunk streams and batched fsyncs for throughput on fast links
+  (today: one stream, chunks in order, two fsyncs per committed chunk)
+- Rotate the mDNS discovery identifier; it is currently stable, so a device is
+  recognisable across sessions on a LAN
 - Move the device private key from its file-backed development store into Keychain, DPAPI, and Android Keystore, and add a trusted-peer store with revocation
 - Add platform permission flows, code signing, notarization, signed updates, and crash-log redaction
 - Complete two-device LAN, fault-injection, large-file, low-disk, resume, accessibility, and supported-OS test matrices

@@ -231,12 +231,23 @@ pub async fn receive_transfer(
                     return Err(TransferError::OversizedChunk(header.encoded_length));
                 }
                 let bytes = read_chunk_payload(&mut peer.reader, &header).await?;
-                receiver.accept_chunk(header.file_id, header.chunk_index, &bytes)?;
+                // Committing a chunk seeks, writes and fsyncs twice; on the async
+                // worker that would stall every other task on this runtime.
+                let (returned, outcome) = tokio::task::spawn_blocking(move || {
+                    let result = receiver.accept_chunk(header.file_id, header.chunk_index, &bytes);
+                    (receiver, result)
+                })
+                .await
+                .map_err(|_| TransferError::Incomplete)?;
+                receiver = returned;
+                outcome?;
                 progress(receiver.bytes_committed());
             }
             ControlMessage::Complete { session_id } if session_id == manifest.session_id => break,
             ControlMessage::Cancel { reason, .. } => {
-                receiver.discard();
+                tokio::task::spawn_blocking(move || receiver.discard())
+                    .await
+                    .map_err(|_| TransferError::Incomplete)?;
                 return Err(TransferError::Cancelled(reason));
             }
             other => return Err(TransferError::UnexpectedMessage(name_of(&other))),
@@ -248,7 +259,11 @@ pub async fn receive_transfer(
         return Err(TransferError::Incomplete);
     }
 
-    let outcome = match receiver.finalize() {
+    // Finalizing hashes the whole file and renames it; also blocking work.
+    let finalized = tokio::task::spawn_blocking(move || receiver.finalize())
+        .await
+        .map_err(|_| TransferError::Incomplete)?;
+    let outcome = match finalized {
         Ok(published) => {
             report_verification(peer, manifest.session_id, true).await?;
             Ok(published)

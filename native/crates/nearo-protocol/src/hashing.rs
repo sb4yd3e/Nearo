@@ -55,6 +55,35 @@ pub fn build_file_manifest(
     Ok(manifest)
 }
 
+/// Confirms only that a file's complete SHA-256 matches its manifest.
+///
+/// One pass, one digest. [`verify_file`] additionally re-hashes every chunk to say
+/// *which* one is damaged, which costs a second hash over the whole file; a receiver
+/// that already verified each chunk as it was committed does not need that.
+pub fn verify_complete_digest(
+    file_path: &Path,
+    manifest: &FileManifest,
+) -> Result<bool, IntegrityError> {
+    manifest.validate()?;
+    let mut reader = BufReader::new(File::open(file_path)?);
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut total = 0_u64;
+
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total = total
+            .checked_add(u64::try_from(read).map_err(|_| IntegrityError::FileTooLarge)?)
+            .ok_or(IntegrityError::FileTooLarge)?;
+    }
+
+    Ok(total == manifest.size && hex::encode(hasher.finalize()) == manifest.sha256)
+}
+
 pub fn verify_file(
     file_path: &Path,
     manifest: &FileManifest,
@@ -190,6 +219,37 @@ mod tests {
 
         assert!(report.is_verified());
         assert_eq!(manifest.chunks.len(), 3);
+    }
+
+    #[test]
+    fn the_complete_digest_check_agrees_with_the_full_verification() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("payload.bin");
+        std::fs::write(&path, b"aaaabbbbcccc").expect("write fixture");
+        let manifest = build_file_manifest(directory.path(), &path, 4).expect("manifest");
+
+        assert!(verify_complete_digest(&path, &manifest).expect("verification"));
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open fixture");
+        file.seek(SeekFrom::Start(5)).expect("seek");
+        file.write_all(b"X").expect("corrupt fixture");
+        drop(file);
+
+        assert!(!verify_complete_digest(&path, &manifest).expect("verification"));
+    }
+
+    #[test]
+    fn the_complete_digest_check_rejects_a_truncated_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("short.bin");
+        std::fs::write(&path, b"aaaabbbb").expect("write fixture");
+        let manifest = build_file_manifest(directory.path(), &path, 4).expect("manifest");
+        std::fs::write(&path, b"aaaa").expect("truncate fixture");
+
+        assert!(!verify_complete_digest(&path, &manifest).expect("verification"));
     }
 
     #[test]

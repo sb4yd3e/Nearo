@@ -13,7 +13,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use nearo_protocol::{FileManifest, ManifestError, TransferManifest, verify_file};
+use nearo_protocol::{FileManifest, ManifestError, TransferManifest, verify_complete_digest};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -137,9 +137,12 @@ impl FileSink {
     /// Verifies the complete SHA-256 and moves `.part` into its final path.
     fn finalize(mut self) -> Result<PathBuf, ReceiverError> {
         self.part.sync_all()?;
-        let report = verify_file(&self.part_path, &self.manifest)
+        // Every chunk was verified against its BLAKE3 digest before it was committed,
+        // so the only question left is whether the whole file matches — one pass, not
+        // a second full re-hash of every chunk.
+        let verified = verify_complete_digest(&self.part_path, &self.manifest)
             .map_err(|error| ReceiverError::Verification(error.to_string()))?;
-        if !report.is_verified() {
+        if !verified {
             self.discard();
             return Err(ReceiverError::DigestMismatch(
                 self.manifest.relative_path.clone(),
@@ -167,9 +170,9 @@ impl FileSink {
 
 /// Receives one authenticated transfer into `root`.
 ///
-/// ponytail: file I/O here is blocking. Callers driving it from an async task
-/// should wrap large transfers in `spawn_blocking` if chunk writes ever start
-/// stalling the runtime.
+/// Every method here does blocking file I/O, including two fsyncs per committed
+/// chunk. `nearo_transport::receive_transfer` runs them on the blocking pool; any
+/// other async caller must do the same.
 pub struct TransferReceiver {
     session_id: Uuid,
     files: BTreeMap<Uuid, FileSink>,

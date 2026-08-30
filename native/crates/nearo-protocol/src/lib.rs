@@ -6,7 +6,9 @@ mod manifest;
 mod signaling;
 mod wire;
 
-pub use hashing::{IntegrityError, VerificationReport, build_file_manifest, verify_file};
+pub use hashing::{
+    IntegrityError, VerificationReport, build_file_manifest, verify_complete_digest, verify_file,
+};
 pub use identity::{
     DOMAIN_PAIRING_BUNDLE, DOMAIN_TRANSFER_MANIFEST, DeviceIdentity, IdentityError,
     default_identity_path, store_secret_file, verify_signature,
