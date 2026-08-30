@@ -72,6 +72,19 @@ impl FilePicker for NativeFilePicker {
             .filter_map(|path| path.into_path().ok())
             .collect())
     }
+
+    async fn pick_folders(&self) -> Result<Vec<PathBuf>, BridgeError> {
+        let (responder, response) = tokio::sync::oneshot::channel();
+        self.app.dialog().file().pick_folders(move |selection| {
+            let _ = responder.send(selection);
+        });
+        let selection = response.await.map_err(|_| BridgeError::OperationFailed)?;
+        Ok(selection
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|path| path.into_path().ok())
+            .collect())
+    }
 }
 
 fn current_platform() -> Option<Platform> {

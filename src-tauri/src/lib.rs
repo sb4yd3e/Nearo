@@ -110,6 +110,11 @@ async fn nearo_pick_files(app: App<'_>) -> Result<Vec<SelectedFile>, String> {
 }
 
 #[tauri::command]
+async fn nearo_pick_folder(app: App<'_>) -> Result<Vec<SelectedFile>, String> {
+    app.get()?.pick_folder().await.map_err(message)
+}
+
+#[tauri::command]
 async fn nearo_release_files(app: App<'_>, file_ids: Vec<String>) -> Result<(), String> {
     app.get()?
         .release_files(ReleaseFilesRequest { file_ids })
@@ -235,6 +240,7 @@ pub fn run() {
             nearo_initialize,
             nearo_get_state,
             nearo_pick_files,
+            nearo_pick_folder,
             nearo_release_files,
             nearo_refresh_peers,
             nearo_refresh_pairing,

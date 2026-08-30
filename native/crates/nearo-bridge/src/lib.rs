@@ -117,6 +117,9 @@ pub enum TransferStatus {
 pub struct SelectedFile {
     /// Opaque native handle; never a filesystem path.
     pub id: String,
+    /// Display name. For a file inside a chosen folder this is the path relative to
+    /// that folder's parent, so the user sees the structure that will be recreated.
+    /// Never absolute, and never contains a parent-directory segment.
     pub name: String,
     pub size: u64,
     /// Lowercase, 64-character SHA-256 digest.
@@ -127,7 +130,14 @@ impl SelectedFile {
     pub fn validate(&self) -> Result<(), BridgeError> {
         validate_opaque_id(&self.id)?;
         let name = self.name.trim();
-        if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', '\0']) {
+        if name.is_empty()
+            || name.len() > 512
+            || name.contains(['\\', '\0'])
+            || name.starts_with('/')
+            || name
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        {
             return Err(BridgeError::InvalidInput("invalid file name"));
         }
         if self.sha256.len() != 64
@@ -218,6 +228,9 @@ pub trait NearoBridge: Send + Sync {
     async fn initialize(&self) -> Result<(), BridgeError>;
     async fn state(&self) -> Result<NearoState, BridgeError>;
     async fn pick_files(&self) -> Result<Vec<SelectedFile>, BridgeError>;
+    /// Selects one or more folders and returns every file inside them, each named
+    /// by its path relative to the folder's parent.
+    async fn pick_folder(&self) -> Result<Vec<SelectedFile>, BridgeError>;
     async fn release_files(&self, request: ReleaseFilesRequest) -> Result<(), BridgeError>;
     async fn refresh_peers(&self) -> Result<(), BridgeError>;
     async fn refresh_pairing(&self) -> Result<(), BridgeError>;
@@ -245,6 +258,31 @@ mod tests {
         };
 
         assert_eq!(file.validate(), Ok(()));
+    }
+
+    #[test]
+    fn selected_file_accepts_a_relative_path_from_a_chosen_folder() {
+        let nested = SelectedFile {
+            id: "file_01JABC".into(),
+            name: "Holiday/2026/beach.jpg".into(),
+            size: 42,
+            sha256: "a".repeat(64),
+        };
+
+        assert_eq!(nested.validate(), Ok(()));
+    }
+
+    #[test]
+    fn selected_file_rejects_a_traversing_or_absolute_name() {
+        for name in ["/etc/passwd", "../secrets.txt", "a//b.txt", "a/../b.txt"] {
+            let file = SelectedFile {
+                id: "file_01JABC".into(),
+                name: name.into(),
+                size: 1,
+                sha256: "a".repeat(64),
+            };
+            assert!(file.validate().is_err(), "{name} must be rejected");
+        }
     }
 
     #[test]

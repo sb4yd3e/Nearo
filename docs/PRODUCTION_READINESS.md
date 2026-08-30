@@ -28,6 +28,9 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 - A rotating diagnostic log with an enforced redaction rule; see `docs/DIAGNOSTICS.md`
 - Per-peer and unknown-device rate limits on incoming offers
 - Abandoned `.part` staging swept at startup
+- Folder transfers: the sender walks the chosen folder, skipping symlinks, and the
+  receiver recreates the structure under the download directory
+- Resume after a cancel, from the UI
 - No product mock device, static pairing token, random progress, fake speed, or simulated success path
 
 ## Blocking release gates
@@ -35,8 +38,10 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 This codebase is not yet a distributable production app. Do not publish the static UI as a file-transfer product: browsers cannot provide the required mDNS, QUIC, secure file handles, or background lifecycle.
 
 - Complete a two-machine macOS ↔ Windows run and an external review of the desktop runtime
-- Add Windows Firewall permission onboarding
-- Add folder transfers, a pause control, and low-disk pausing mid-transfer
+- Automate the Windows Firewall rule; today the first launch shows the system prompt and
+  the app explains the consequence of declining it
+- Add a true streaming pause (today: cancel keeps the staging and "ส่งต่อจากเดิม" resumes it)
+- Add low-disk pausing mid-transfer (free space is only checked before staging)
 - Move the device and QUIC private keys into Keychain, DPAPI, and Android Keystore
 - Add bounded concurrent chunk streams for throughput on fast links
 - Move the device private key from its file-backed development store into Keychain, DPAPI, and Android Keystore, and add a trusted-peer store with revocation

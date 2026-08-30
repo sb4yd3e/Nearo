@@ -48,6 +48,10 @@ const OFFER_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// Progress arrives per chunk; publishing every one would flood the shell's IPC.
 const PROGRESS_PUBLISH_INTERVAL: Duration = Duration::from_millis(120);
 const MAX_SELECTED_FILES: usize = 500;
+/// A folder can hold far more than a hand-picked selection, but not without limit.
+const MAX_FOLDER_FILES: usize = 2_000;
+/// Depth cap for the folder walk, so a deep or looping tree cannot stall the picker.
+const MAX_FOLDER_DEPTH: u32 = 32;
 /// Opaque file handles are kept until released; bound the map so repeated picking
 /// cannot grow it without limit.
 const MAX_TRACKED_FILES: usize = 2_000;
@@ -81,6 +85,8 @@ pub struct RuntimeConfig {
 #[async_trait]
 pub trait FilePicker: Send + Sync + 'static {
     async fn pick_files(&self) -> Result<Vec<PathBuf>, BridgeError>;
+    /// Selects whole folders. Their contents are walked by the runtime, not the shell.
+    async fn pick_folders(&self) -> Result<Vec<PathBuf>, BridgeError>;
 }
 
 struct PickedFile {
@@ -311,6 +317,49 @@ impl NearoRuntime {
     pub fn close_pairing_window(&self) {
         self.shared.close_pairing_window();
         self.shared.publish();
+    }
+
+    /// Hashes each `(transfer_root, file)` pair and returns opaque handles for them.
+    ///
+    /// `transfer_root` decides the name the receiver recreates: a hand-picked file
+    /// uses its own parent and so arrives flat, while a file from a chosen folder
+    /// uses that folder's parent and so arrives inside it.
+    async fn hash_and_track(
+        &self,
+        jobs: Vec<(PathBuf, PathBuf)>,
+    ) -> Result<Vec<SelectedFile>, BridgeError> {
+        // Hashing is CPU and disk bound; keep it off the async runtime.
+        let hashed = tokio::task::spawn_blocking(move || {
+            jobs.into_iter()
+                .map(|(root, path)| {
+                    build_file_manifest(&root, &path, CHUNK_SIZE_DEFAULT)
+                        .map(|manifest| PickedFile { path, manifest })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .map_err(|_| BridgeError::OperationFailed)?
+        .map_err(|_| BridgeError::Failed("อ่านไฟล์ที่เลือกไม่สำเร็จ".to_owned()))?;
+
+        let mut selected = Vec::with_capacity(hashed.len());
+        let mut files = lock(&self.shared.files);
+        for picked in hashed {
+            let id = format!("file_{}", Uuid::now_v7().simple());
+            selected.push(SelectedFile {
+                id: id.clone(),
+                name: picked.manifest.relative_path.clone(),
+                size: picked.manifest.size,
+                sha256: picked.manifest.sha256.clone(),
+            });
+            files.insert(id, picked);
+        }
+        prune_tracked_files(&mut files);
+        drop(files);
+
+        for file in &selected {
+            file.validate()?;
+        }
+        Ok(selected)
     }
 
     fn refresh_pairing_material(&self) -> Result<(), RuntimeError> {
@@ -764,41 +813,30 @@ impl NearoBridge for NearoRuntime {
                 "เลือกได้สูงสุด {MAX_SELECTED_FILES} ไฟล์ต่อครั้ง"
             )));
         }
+        // Each file is named by itself; nothing about where it came from is sent.
+        let jobs = paths
+            .into_iter()
+            .map(|path| {
+                let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+                (root, path)
+            })
+            .collect();
+        self.hash_and_track(jobs).await
+    }
 
-        // Hashing is CPU and disk bound; keep it off the async runtime.
-        let hashed = tokio::task::spawn_blocking(move || {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let root = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-                    build_file_manifest(&root, &path, CHUNK_SIZE_DEFAULT)
-                        .map(|manifest| PickedFile { path, manifest })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .await
-        .map_err(|_| BridgeError::OperationFailed)?
-        .map_err(|_| BridgeError::Failed("อ่านไฟล์ที่เลือกไม่สำเร็จ".to_owned()))?;
-
-        let mut selected = Vec::with_capacity(hashed.len());
-        let mut files = lock(&self.shared.files);
-        for picked in hashed {
-            let id = format!("file_{}", Uuid::now_v7().simple());
-            selected.push(SelectedFile {
-                id: id.clone(),
-                name: picked.manifest.relative_path.clone(),
-                size: picked.manifest.size,
-                sha256: picked.manifest.sha256.clone(),
-            });
-            files.insert(id, picked);
+    async fn pick_folder(&self) -> Result<Vec<SelectedFile>, BridgeError> {
+        let folders = self.picker.pick_folders().await?;
+        if folders.is_empty() {
+            return Ok(Vec::new());
         }
-        prune_tracked_files(&mut files);
-        drop(files);
 
-        for file in &selected {
-            file.validate()?;
+        let jobs = tokio::task::spawn_blocking(move || collect_folder_files(&folders))
+            .await
+            .map_err(|_| BridgeError::OperationFailed)??;
+        if jobs.is_empty() {
+            return Err(BridgeError::Failed("โฟลเดอร์ที่เลือกไม่มีไฟล์".to_owned()));
         }
-        Ok(selected)
+        self.hash_and_track(jobs).await
     }
 
     async fn release_files(&self, request: ReleaseFilesRequest) -> Result<(), BridgeError> {
@@ -1021,6 +1059,57 @@ impl NearoBridge for NearoRuntime {
     }
 }
 
+/// Lists every regular file inside the chosen folders, paired with the root that
+/// names it.
+///
+/// Symlinks are skipped outright, in both directions: following one could walk out of
+/// the chosen folder, and sending one as a file would send whatever it points at.
+fn collect_folder_files(folders: &[PathBuf]) -> Result<Vec<(PathBuf, PathBuf)>, BridgeError> {
+    let mut jobs = Vec::new();
+    for folder in folders {
+        // The folder's own name has to survive, so names are taken from its parent.
+        let root = folder.parent().unwrap_or(Path::new(".")).to_path_buf();
+        walk_folder(folder, &root, &mut jobs, 0)?;
+    }
+    Ok(jobs)
+}
+
+fn walk_folder(
+    directory: &Path,
+    root: &Path,
+    jobs: &mut Vec<(PathBuf, PathBuf)>,
+    depth: u32,
+) -> Result<(), BridgeError> {
+    if depth > MAX_FOLDER_DEPTH {
+        return Err(BridgeError::Failed("โฟลเดอร์ซ้อนกันลึกเกินไป".to_owned()));
+    }
+    let entries = std::fs::read_dir(directory)
+        .map_err(|_| BridgeError::Failed("เปิดโฟลเดอร์ที่เลือกไม่ได้".to_owned()))?;
+
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            walk_folder(&entry.path(), root, jobs, depth + 1)?;
+            continue;
+        }
+        if !kind.is_file() {
+            continue;
+        }
+        if jobs.len() >= MAX_FOLDER_FILES {
+            return Err(BridgeError::Failed(format!(
+                "โฟลเดอร์มีไฟล์เกิน {MAX_FOLDER_FILES} ไฟล์"
+            )));
+        }
+        jobs.push((root.to_path_buf(), entry.path()));
+    }
+    Ok(())
+}
+
 /// Drops the oldest handles once the map grows past its ceiling.
 ///
 /// Ids are UUIDv7, so lexical order is arrival order.
@@ -1185,6 +1274,46 @@ pub fn peer_verification_code(identity_key: &str, certificate_sha256: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_walk_keeps_structure_and_skips_symlinks() {
+        let base = tempfile::tempdir().expect("base");
+        let folder = base.path().join("Holiday");
+        std::fs::create_dir_all(folder.join("2026/beach")).expect("tree");
+        std::fs::write(folder.join("readme.txt"), b"top").expect("file");
+        std::fs::write(folder.join("2026/beach/wave.jpg"), b"nested").expect("file");
+
+        // A symlink out of the chosen folder must not be followed or sent.
+        let outside = base.path().join("secret.txt");
+        std::fs::write(&outside, b"not yours").expect("outside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, folder.join("link.txt")).expect("symlink");
+
+        let jobs = collect_folder_files(std::slice::from_ref(&folder)).expect("walk");
+        let mut names: Vec<String> = jobs
+            .iter()
+            .map(|(root, path)| {
+                path.strip_prefix(root)
+                    .expect("under root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        names.sort();
+
+        assert_eq!(
+            names,
+            vec![
+                "Holiday/2026/beach/wave.jpg".to_owned(),
+                "Holiday/readme.txt".to_owned(),
+            ],
+            "the folder name and its structure must survive, and the symlink must not"
+        );
+        assert!(
+            jobs.iter().all(|(root, _)| root == base.path()),
+            "names are taken from the chosen folder's parent"
+        );
+    }
 
     #[test]
     fn a_trusted_peer_gets_a_budget_of_offers_per_window() {

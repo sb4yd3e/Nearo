@@ -59,6 +59,11 @@
           <span><strong>เลือกไฟล์</strong><small>คำนวณ checksum แบบ streaming ก่อนส่ง</small></span>
           <span data-icon="chevron" aria-hidden="true"></span>
         </button>
+        <button class="file-picker" id="chooseFolderButton" type="button" disabled>
+          <span class="symbol" data-icon="folder" aria-hidden="true"></span>
+          <span><strong>เลือกโฟลเดอร์</strong><small>ส่งทั้งโฟลเดอร์ พร้อมโครงสร้างข้างใน</small></span>
+          <span data-icon="chevron" aria-hidden="true"></span>
+        </button>
 
         <section class="selected-section" id="selectedSection" aria-labelledby="selectedTitle" hidden>
           <div class="section-heading compact">
@@ -128,7 +133,10 @@
         </div>
         <p id="transferDetail"></p>
         <progress class="progress-track" id="transferProgress" aria-labelledby="transferTitle" max="100" value="0">0%</progress>
-        <button class="text-button danger" id="cancelTransferButton" type="button">ยกเลิกการส่ง</button>
+        <div class="button-row">
+          <button class="text-button danger" id="cancelTransferButton" type="button">ยกเลิกการส่ง</button>
+          <button class="secondary-button" id="resumeTransferButton" type="button" hidden>ส่งต่อจากเดิม</button>
+        </div>
       </section>
     </main>
 

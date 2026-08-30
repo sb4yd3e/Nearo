@@ -255,10 +255,11 @@ measurements are still outstanding.
 - [x] Revoke UI for a trusted device, showing the code that peer displayed while pairing
 - [x] Free-space check before a transfer is staged
 - [x] macOS Local Network usage description and Bonjour service declaration
-- [ ] Pause and resume from the UI (cancel then re-send resumes today)
-- [ ] Windows Firewall rule onboarding
+- [x] Folder manifest and safe directory creation
+- [x] Resume from the UI after a cancel
+- [ ] A true streaming pause that holds the connection open
+- [ ] Windows Firewall rule onboarding beyond the system prompt
 - [ ] Two-machine macOS ↔ Windows discovery and transfer run
-- [ ] Folder manifest and safe directory creation
 
 Exit criterion: macOS ↔ Windows transfers files/folders on LAN with no internet and survives app restart.
 

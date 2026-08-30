@@ -4,6 +4,7 @@ const icons = {
   send: icon('<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>'),
   download: icon('<path d="M12 3v12m-5-5 5 5 5-5"/><path d="M5 21h14"/>'),
   file: icon('<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>'),
+  folder: icon('<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>'),
   refresh: icon('<path d="M20 7h-5V2"/><path d="M20 7a9 9 0 1 0 1 8"/>'),
   chevron: icon('<path d="m9 18 6-6-6-6"/>'),
   qr: icon('<rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><path d="M15 15h2v2h-2zm4 0h2v6h-2zm-4 4h2v2h-2z"/>'),
@@ -29,6 +30,7 @@ let selectedFiles = [];
 let state = null;
 let activeOfferId = null;
 let currentMode = 'send';
+let lastSend = null;
 let pairingRequestedAt = 0;
 
 function escapeHtml(value) {
@@ -96,6 +98,7 @@ function createBridge() {
     initialize: () => command('initialize'),
     getState: () => command('get_state'),
     pickFiles: () => command('pick_files'),
+    pickFolder: () => command('pick_folder'),
     refreshPeers: () => command('refresh_peers'),
     refreshPairing: () => command('refresh_pairing'),
     sendFiles: (payload) => command('send_files', payload),
@@ -131,7 +134,7 @@ function setRuntimeBanner(kind, text) {
 }
 
 function setControlsEnabled(enabled) {
-  ['#settingsButton', '#chooseFilesButton', '#refreshButton', '#pairDeviceButton'].forEach((selector) => { $(selector).disabled = !enabled; });
+  ['#settingsButton', '#chooseFilesButton', '#chooseFolderButton', '#refreshButton', '#pairDeviceButton'].forEach((selector) => { $(selector).disabled = !enabled; });
 }
 
 function fileMarkup(file) {
@@ -211,6 +214,10 @@ function renderTransfer() {
   progress.value = percent;
   progress.textContent = `${percent}%`;
   $('#cancelTransferButton').hidden = !['connecting', 'awaiting_acceptance', 'transferring', 'verifying'].includes(status);
+  // A cancelled transfer keeps its staging, so sending the same files again picks
+  // up from the chunks already committed rather than starting over.
+  const resumable = status === 'cancelled' && lastSend && lastSend.transferId === transfer.id;
+  $('#resumeTransferButton').hidden = !resumable;
 }
 
 function render() {
@@ -325,15 +332,19 @@ function showError(error) {
   showToast(message);
 }
 
-$('#chooseFilesButton').addEventListener('click', async () => {
+async function choose(method) {
   try {
-    const result = await bridgeCall('pickFiles');
+    const result = await bridgeCall(method);
     const files = Array.isArray(result) ? result : result?.files;
     if (!Array.isArray(files)) throw new Error('Native file picker returned an invalid result');
-    selectedFiles = files.slice(0, 1000).map(normalizeFile);
+    if (!files.length) return;
+    selectedFiles = files.slice(0, 4000).map(normalizeFile);
     renderFiles();
   } catch (error) { showError(error); }
-});
+}
+
+$('#chooseFilesButton').addEventListener('click', () => choose('pickFiles'));
+$('#chooseFolderButton').addEventListener('click', () => choose('pickFolder'));
 
 $('#clearFilesButton').addEventListener('click', async () => {
   const fileIds = selectedFiles.map((file) => file.id);
@@ -368,8 +379,9 @@ $('#peerList').addEventListener('click', (event) => {
       selectedFiles = [];
       closeModal();
       await refreshState();
-      // The manifest is already built; the native handles are no longer needed.
-      if (typeof bridgeApi?.releaseFiles === 'function') bridgeCall('releaseFiles', { fileIds }).catch(() => {});
+      // Remember the handles so a cancelled transfer can be resumed, and let the
+      // native side reclaim them if the user never does.
+      lastSend = { peerId: peer.id, fileIds, transferId: state?.transfer?.id || null };
     } catch (error) { confirm.disabled = false; showError(error); }
   });
 });
@@ -473,6 +485,18 @@ function showSettings() {
 $('#settingsButton').addEventListener('click', showSettings);
 $('#acceptOfferButton').addEventListener('click', async () => { if (!activeOfferId) return; try { await bridgeCall('acceptOffer', { offerId: activeOfferId }); await refreshState(); } catch (error) { showError(error); } });
 $('#declineOfferButton').addEventListener('click', async () => { if (!activeOfferId) return; try { await bridgeCall('declineOffer', { offerId: activeOfferId }); await refreshState(); } catch (error) { showError(error); } });
+$('#resumeTransferButton').addEventListener('click', async (event) => {
+  if (!lastSend) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await bridgeCall('sendFiles', { peerId: lastSend.peerId, fileIds: lastSend.fileIds });
+    await refreshState();
+    lastSend = { ...lastSend, transferId: state?.transfer?.id || null };
+  } catch (error) { showError(error); }
+  finally { button.disabled = false; }
+});
+
 $('#cancelTransferButton').addEventListener('click', () => {
   const transferId = safeText(state?.transfer?.id, 128);
   if (!transferId) return;

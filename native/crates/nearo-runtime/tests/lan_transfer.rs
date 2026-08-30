@@ -17,12 +17,35 @@ use tokio::time::{sleep, timeout};
 const SETTLE: Duration = Duration::from_millis(50);
 const DEADLINE: Duration = Duration::from_secs(20);
 
-struct StaticPicker(Vec<PathBuf>);
+struct StaticPicker {
+    files: Vec<PathBuf>,
+    folders: Vec<PathBuf>,
+}
+
+impl StaticPicker {
+    fn files(files: Vec<PathBuf>) -> Self {
+        Self {
+            files,
+            folders: Vec::new(),
+        }
+    }
+
+    fn folder(folder: PathBuf) -> Self {
+        Self {
+            files: Vec::new(),
+            folders: vec![folder],
+        }
+    }
+}
 
 #[async_trait]
 impl FilePicker for StaticPicker {
     async fn pick_files(&self) -> Result<Vec<PathBuf>, nearo_bridge::BridgeError> {
-        Ok(self.0.clone())
+        Ok(self.files.clone())
+    }
+
+    async fn pick_folders(&self) -> Result<Vec<PathBuf>, nearo_bridge::BridgeError> {
+        Ok(self.folders.clone())
     }
 }
 
@@ -32,7 +55,7 @@ struct Device {
     downloads: tempfile::TempDir,
 }
 
-async fn device(name: &str, picks: Vec<PathBuf>) -> Device {
+async fn device(name: &str, picker: StaticPicker) -> Device {
     let data = tempfile::tempdir().expect("data directory");
     let downloads = tempfile::tempdir().expect("download directory");
     let runtime = NearoRuntime::start(
@@ -43,7 +66,7 @@ async fn device(name: &str, picks: Vec<PathBuf>) -> Device {
             version: "0.0.0-test".into(),
             default_device_name: name.to_owned(),
         },
-        Arc::new(StaticPicker(picks)),
+        Arc::new(picker),
     )
     .await
     .expect("runtime starts");
@@ -135,8 +158,8 @@ async fn paired_devices_transfer_a_verified_file() {
     let bytes: Vec<u8> = (0..3_000_000_u32).map(|index| index as u8).collect();
     let (_source, source_path) = payload_file(&bytes);
 
-    let receiver = device("Receiver", Vec::new()).await;
-    let sender = device("Sender", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Sender", StaticPicker::files(vec![source_path])).await;
     go_quiet(&receiver, "Receiver").await;
     go_quiet(&sender, "Sender").await;
 
@@ -196,8 +219,8 @@ async fn paired_devices_transfer_a_verified_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_declined_offer_publishes_nothing() {
     let (_source, source_path) = payload_file(b"declined payload");
-    let receiver = device("Receiver", Vec::new()).await;
-    let sender = device("Sender", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Sender", StaticPicker::files(vec![source_path])).await;
     go_quiet(&receiver, "Receiver").await;
     go_quiet(&sender, "Sender").await;
 
@@ -261,8 +284,8 @@ async fn a_declined_offer_publishes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_pairing_window_rejects_an_unknown_device() {
     let (_source, source_path) = payload_file(b"unpaired payload");
-    let receiver = device("Receiver", Vec::new()).await;
-    let stranger = device("Stranger", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let stranger = device("Stranger", StaticPicker::files(vec![source_path])).await;
     go_quiet(&receiver, "Receiver").await;
     go_quiet(&stranger, "Stranger").await;
 
@@ -306,9 +329,9 @@ async fn a_closed_pairing_window_rejects_an_unknown_device() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accepting_an_offer_closes_the_pairing_window() {
     let (_source, source_path) = payload_file(b"first arrival");
-    let receiver = device("Receiver", Vec::new()).await;
-    let first = device("First", vec![source_path.clone()]).await;
-    let second = device("Second", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let first = device("First", StaticPicker::files(vec![source_path.clone()])).await;
+    let second = device("Second", StaticPicker::files(vec![source_path])).await;
     for (device, name) in [
         (&receiver, "Receiver"),
         (&first, "First"),
@@ -390,7 +413,7 @@ async fn identity_and_pairings_survive_a_restart() {
         default_device_name: "Restarting".into(),
     };
 
-    let first = NearoRuntime::start(config(), Arc::new(StaticPicker(Vec::new())))
+    let first = NearoRuntime::start(config(), Arc::new(StaticPicker::files(Vec::new())))
         .await
         .expect("first start");
     first
@@ -406,7 +429,7 @@ async fn identity_and_pairings_survive_a_restart() {
     let first_qr_code = before.pairing.expect("pairing").code;
     drop(first);
 
-    let second = NearoRuntime::start(config(), Arc::new(StaticPicker(Vec::new())))
+    let second = NearoRuntime::start(config(), Arc::new(StaticPicker::files(Vec::new())))
         .await
         .expect("second start");
     second.refresh_pairing().await.expect("pairing");
@@ -425,8 +448,8 @@ async fn identity_and_pairings_survive_a_restart() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a network interface with working multicast"]
 async fn devices_discover_each_other_over_mdns() {
-    let receiver = device("Nearo Receiver", Vec::new()).await;
-    let sender = device("Nearo Sender", Vec::new()).await;
+    let receiver = device("Nearo Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Nearo Sender", StaticPicker::files(Vec::new())).await;
     for (device, name) in [(&receiver, "Nearo Receiver"), (&sender, "Nearo Sender")] {
         device
             .runtime
@@ -478,8 +501,8 @@ async fn active_transfer_id(device: &Device) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_frees_the_transfer_slot() {
     let (_source, source_path) = payload_file(b"never accepted");
-    let receiver = device("Receiver", Vec::new()).await;
-    let sender = device("Sender", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Sender", StaticPicker::files(vec![source_path])).await;
     go_quiet(&receiver, "Receiver").await;
     go_quiet(&sender, "Sender").await;
 
@@ -516,8 +539,8 @@ async fn a_cancelled_receive_keeps_its_staging_and_resumes() {
         .collect();
     let (_source, source_path) = payload_file(&bytes);
 
-    let receiver = device("Receiver", Vec::new()).await;
-    let sender = device("Sender", vec![source_path]).await;
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Sender", StaticPicker::files(vec![source_path])).await;
     go_quiet(&receiver, "Receiver").await;
     go_quiet(&sender, "Sender").await;
     let payload = pairing_payload(&receiver).await;
@@ -584,7 +607,7 @@ async fn a_cancelled_receive_keeps_its_staging_and_resumes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renaming_the_device_reissues_the_pairing_bundle() {
-    let device = device("Before", Vec::new()).await;
+    let device = device("Before", StaticPicker::files(Vec::new())).await;
     device.runtime.refresh_pairing().await.expect("pairing");
     let before = device
         .runtime
@@ -616,5 +639,65 @@ async fn renaming_the_device_reissues_the_pairing_bundle() {
     assert_eq!(
         after.code, before.code,
         "the verification code follows the keys, not the name"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_folder_arrives_with_its_structure() {
+    let base = tempfile::tempdir().expect("base");
+    let folder = base.path().join("Holiday");
+    std::fs::create_dir_all(folder.join("2026/beach")).expect("tree");
+    std::fs::write(folder.join("readme.txt"), b"top level").expect("file");
+    std::fs::write(folder.join("2026/beach/wave.bin"), b"nested payload").expect("file");
+
+    let receiver = device("Receiver", StaticPicker::files(Vec::new())).await;
+    let sender = device("Sender", StaticPicker::folder(folder)).await;
+    go_quiet(&receiver, "Receiver").await;
+    go_quiet(&sender, "Sender").await;
+
+    let payload = pairing_payload(&receiver).await;
+    sender
+        .runtime
+        .pair(PairRequest::Payload { payload })
+        .await
+        .expect("pairing succeeds");
+
+    let selected = sender.runtime.pick_folder().await.expect("pick folder");
+    let mut names: Vec<String> = selected.iter().map(|file| file.name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "Holiday/2026/beach/wave.bin".to_owned(),
+            "Holiday/readme.txt".to_owned(),
+        ]
+    );
+
+    let accepting = tokio::spawn({
+        let runtime = Arc::clone(&receiver.runtime);
+        async move { accept_first_offer(&runtime).await }
+    });
+    let peer_id = sender.runtime.state().await.expect("state").peers[0]
+        .id
+        .clone();
+    sender
+        .runtime
+        .send_files(SendFilesRequest {
+            peer_id,
+            file_ids: selected.iter().map(|file| file.id.clone()).collect(),
+        })
+        .await
+        .expect("send starts");
+    accepting.await.expect("offer accepted");
+    wait_for_status(&receiver, TransferStatus::Completed).await;
+
+    let root = receiver.downloads.path().join("Holiday");
+    assert_eq!(
+        std::fs::read(root.join("readme.txt")).expect("top level file"),
+        b"top level"
+    );
+    assert_eq!(
+        std::fs::read(root.join("2026/beach/wave.bin")).expect("nested file"),
+        b"nested payload"
     );
 }
