@@ -25,6 +25,9 @@ The macOS and Windows shells run the real transfer engine. Android and iOS keep 
 - Colliding destinations land as `name (2).ext`; a resume keeps the original name
 - Revoke UI, and a verification code both users can compare at pairing time: the receiver shows it on its QR card, the sender shows the same value for that peer
 - Property tests over `decode_control` and `decode_pairing_payload`, including single-byte mutation
+- A rotating diagnostic log with an enforced redaction rule; see `docs/DIAGNOSTICS.md`
+- Per-peer and unknown-device rate limits on incoming offers
+- Abandoned `.part` staging swept at startup
 - No product mock device, static pairing token, random progress, fake speed, or simulated success path
 
 ## Blocking release gates
@@ -35,7 +38,6 @@ This codebase is not yet a distributable production app. Do not publish the stat
 - Add Windows Firewall permission onboarding
 - Add folder transfers, a pause control, and low-disk pausing mid-transfer
 - Move the device and QUIC private keys into Keychain, DPAPI, and Android Keystore
-- Add redacted diagnostic logging; today a failure reports only a user-facing sentence
 - Add bounded concurrent chunk streams for throughput on fast links
 - Move the device private key from its file-backed development store into Keychain, DPAPI, and Android Keystore, and add a trusted-peer store with revocation
 - Add platform permission flows, code signing, notarization, signed updates, and crash-log redaction

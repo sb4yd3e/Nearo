@@ -25,6 +25,9 @@ const MOBILE_UNAVAILABLE: &str =
 struct AppBridge {
     bridge: Option<Arc<dyn NearoBridge>>,
     unavailable: String,
+    /// Keeps the diagnostic log writer alive; dropping it stops logging.
+    #[cfg(desktop)]
+    _log: desktop::LogGuard,
 }
 
 impl AppBridge {
@@ -32,6 +35,8 @@ impl AppBridge {
         Self {
             bridge: None,
             unavailable: message.into(),
+            #[cfg(desktop)]
+            _log: None,
         }
     }
 
@@ -200,9 +205,10 @@ async fn nearo_cancel_transfer(app: App<'_>, transfer_id: String) -> Result<(), 
 #[cfg(desktop)]
 fn build_bridge(app: &tauri::AppHandle) -> AppBridge {
     match desktop::start(app) {
-        Ok(bridge) => AppBridge {
+        Ok((bridge, log)) => AppBridge {
             bridge: Some(bridge),
             unavailable: String::new(),
+            _log: log,
         },
         Err(error) => AppBridge::unavailable(error),
     }

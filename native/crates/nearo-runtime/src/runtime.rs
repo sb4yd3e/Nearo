@@ -32,6 +32,7 @@ use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot},
     task::JoinHandle,
 };
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -233,7 +234,9 @@ impl NearoRuntime {
             presence_shared.publish();
         }))
         .ok();
-        if presence.is_none() {
+        let presence_available = presence.is_some();
+        if !presence_available {
+            warn!("mDNS is unavailable on this network; pairing links still work");
             lock(&shared.model).discovery_unavailable = true;
         }
 
@@ -241,7 +244,10 @@ impl NearoRuntime {
         // here because no transfer of this session can own any staging file yet.
         let sweep_root = shared.download_directory.clone();
         tokio::task::spawn_blocking(move || {
-            sweep_abandoned_staging(&sweep_root, ABANDONED_STAGING_AGE);
+            let removed = sweep_abandoned_staging(&sweep_root, ABANDONED_STAGING_AGE);
+            if removed > 0 {
+                info!(removed, "swept abandoned transfer staging");
+            }
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -261,6 +267,13 @@ impl NearoRuntime {
         });
         runtime.apply_presence();
         runtime.shared.publish();
+        info!(
+            device = %runtime.shared.identity.id(),
+            port,
+            discovery = presence_available,
+            trusted_peers = lock(&runtime.shared.trust).peers().len(),
+            "runtime started"
+        );
         Ok(runtime)
     }
 
@@ -496,6 +509,10 @@ async fn accept_incoming(listener: Arc<QuicListener>, shared: Arc<Shared>) {
         };
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
             // Shed load rather than queue: the sender can retry.
+            warn!(
+                limit = MAX_INBOUND_CONNECTIONS,
+                "refused an inbound connection"
+            );
             drop(peer);
             continue;
         };
@@ -576,18 +593,26 @@ async fn receive_one(
     let Some(session_id) = session_id else {
         shared.publish();
         return match outcome {
-            Some(Err(error)) => Err(RuntimeError::Transfer(error.to_string())),
+            Some(Err(error)) => {
+                debug!(
+                    kind = transfer_error_kind(&error),
+                    "inbound connection ended without a transfer"
+                );
+                Err(RuntimeError::Transfer(error.to_string()))
+            }
             _ => Ok(()),
         };
     };
     match outcome {
         None => {
+            info!(session = %session_id, "receive cancelled; staging kept for resume");
             shared.finish_transfer(&session_id, |transfer| {
                 transfer.status = TransferStatus::Cancelled;
             });
             Ok(())
         }
-        Some(Ok(_)) => {
+        Some(Ok(published)) => {
+            info!(session = %session_id, files = published.len(), "receive verified");
             shared.finish_transfer(&session_id, |transfer| {
                 transfer.status = TransferStatus::Completed;
                 transfer.bytes_confirmed = transfer.total_bytes;
@@ -595,6 +620,7 @@ async fn receive_one(
             Ok(())
         }
         Some(Err(error)) => {
+            warn!(session = %session_id, kind = transfer_error_kind(&error), "receive failed");
             shared.finish_transfer(&session_id, |transfer| {
                 transfer.status = TransferStatus::Failed;
                 transfer.error = Some("รับไฟล์ไม่สำเร็จ".to_owned());
@@ -641,6 +667,11 @@ async fn decide_incoming_offer(
     // Rate limit before the prompt: a peer that can offer can otherwise spam the
     // screen, and an unknown one only gets a handful of tries at the open window.
     if !lock(&shared.offer_rate).admit(&manifest.sender.identity_key, already_trusted) {
+        warn!(
+            peer = %manifest.sender.id,
+            trusted = already_trusted,
+            "offer refused: rate limit"
+        );
         return None;
     }
     // An unknown device is always shown to the user, whatever the setting says.
@@ -678,6 +709,7 @@ async fn decide_incoming_offer(
     lock(&shared.pending_offer).take();
     lock(&shared.model).incoming = None;
     if !accepted {
+        info!(session = %manifest.session_id, "offer declined or timed out");
         shared.publish();
         return None;
     }
@@ -698,8 +730,15 @@ async fn decide_incoming_offer(
             shared.publish();
             return None;
         }
+        info!(peer = %manifest.sender.id, "confirmed a new device; pairing window closed");
         shared.close_pairing_window();
     }
+    info!(
+        session = %manifest.session_id,
+        files = manifest.files.len(),
+        bytes = manifest.total_bytes,
+        "offer accepted"
+    );
     begin(shared).then_some(accepted_file_ids)
 }
 
@@ -798,9 +837,11 @@ impl NearoBridge for NearoRuntime {
         }
         let peer = crate::store::TrustedPeer::from_bundle(&bundle, now_unix_ms())
             .map_err(|_| BridgeError::Failed("ข้อมูลการจับคู่ไม่ถูกต้อง".to_owned()))?;
+        let device_id = peer.device_id;
         lock(&self.shared.trust)
             .remember(peer)
             .map_err(|error| BridgeError::Failed(error.to_string()))?;
+        info!(peer = %device_id, "paired from a pairing link");
         self.shared.publish();
         Ok(())
     }
@@ -870,6 +911,14 @@ impl NearoBridge for NearoRuntime {
             return Err(BridgeError::Failed("มีการส่งไฟล์ที่ยังไม่เสร็จอยู่".to_owned()));
         }
 
+        info!(
+            session = %transfer_id,
+            peer = %peer.device_id,
+            files = manifest.files.len(),
+            bytes = manifest.total_bytes,
+            candidates = addresses.len(),
+            "send started"
+        );
         let shared = Arc::clone(&self.shared);
         tokio::spawn(async move {
             let outcome = tokio::select! {
@@ -878,17 +927,26 @@ impl NearoBridge for NearoRuntime {
                 () = cancel.notified() => None,
             };
             match outcome {
-                None => shared.finish_transfer(&transfer_id, |transfer| {
-                    transfer.status = TransferStatus::Cancelled;
-                }),
-                Some(Ok(())) => shared.finish_transfer(&transfer_id, |transfer| {
-                    transfer.status = TransferStatus::Completed;
-                    transfer.bytes_confirmed = transfer.total_bytes;
-                }),
-                Some(Err(message)) => shared.finish_transfer(&transfer_id, |transfer| {
-                    transfer.status = TransferStatus::Failed;
-                    transfer.error = Some(message);
-                }),
+                None => {
+                    info!(session = %transfer_id, "send cancelled");
+                    shared.finish_transfer(&transfer_id, |transfer| {
+                        transfer.status = TransferStatus::Cancelled;
+                    });
+                }
+                Some(Ok(())) => {
+                    info!(session = %transfer_id, "send verified by the receiver");
+                    shared.finish_transfer(&transfer_id, |transfer| {
+                        transfer.status = TransferStatus::Completed;
+                        transfer.bytes_confirmed = transfer.total_bytes;
+                    });
+                }
+                Some(Err(message)) => {
+                    warn!(session = %transfer_id, "send failed");
+                    shared.finish_transfer(&transfer_id, |transfer| {
+                        transfer.status = TransferStatus::Failed;
+                        transfer.error = Some(message);
+                    });
+                }
             }
         });
         Ok(())
@@ -1032,7 +1090,14 @@ async fn run_send(
             identity_fingerprint: peer.certificate_sha256.clone(),
         })
         .await
-        .map_err(|_| "เชื่อมต่ออุปกรณ์ปลายทางไม่ได้".to_owned())?;
+        .map_err(|error| {
+            warn!(
+                peer = %peer.device_id,
+                kind = transport_error_kind(&error),
+                "could not connect to the peer"
+            );
+            "เชื่อมต่ออุปกรณ์ปลายทางไม่ได้".to_owned()
+        })?;
 
     shared.update_matching_transfer(transfer_id, |transfer| {
         transfer.status = TransferStatus::AwaitingAcceptance;
@@ -1062,6 +1127,42 @@ async fn run_send(
     )
     .await
     .map_err(|error| send_failure_message(&error))
+}
+
+/// A coarse label safe to write to disk.
+///
+/// `Display` on these errors embeds relative paths and transport detail, which
+/// `docs/DIAGNOSTICS.md` forbids in the log, so never log the error itself.
+fn transfer_error_kind(error: &nearo_transport::TransferError) -> &'static str {
+    use nearo_transport::TransferError;
+    match error {
+        TransferError::Framing(_) => "framing",
+        TransferError::Manifest(_) => "manifest",
+        TransferError::Receiver(_) => "receiver",
+        TransferError::Io(_) => "io",
+        TransferError::UnsupportedProtocol => "unsupported_protocol",
+        TransferError::SessionMismatch => "session_mismatch",
+        TransferError::UnexpectedMessage(_) => "unexpected_message",
+        TransferError::UntrustedSender => "untrusted_sender",
+        TransferError::Declined => "declined",
+        TransferError::Cancelled(_) => "cancelled",
+        TransferError::UnknownFile => "unknown_file",
+        TransferError::UnknownChunk => "unknown_chunk",
+        TransferError::OversizedChunk(_) => "oversized_chunk",
+        TransferError::SourceChanged(_) => "source_changed",
+        TransferError::Incomplete => "incomplete",
+        TransferError::RemoteVerificationFailed => "remote_verification_failed",
+    }
+}
+
+fn transport_error_kind(error: &TransportError) -> &'static str {
+    match error {
+        TransportError::Unavailable(_) => "unavailable",
+        TransportError::Timeout => "timeout",
+        TransportError::IdentityMismatch => "identity_mismatch",
+        TransportError::Io(_) => "io",
+        TransportError::Other(_) => "other",
+    }
 }
 
 fn send_failure_message(error: &nearo_transport::TransferError) -> String {

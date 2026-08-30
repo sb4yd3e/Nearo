@@ -55,7 +55,7 @@ Key modules:
 
 - `src/lib.rs` — Tauri command surface. Forwards to a `NearoBridge`; falls back to a
   fail-closed state on mobile or when the runtime cannot start.
-- `src/desktop.rs` — starts `nearo-runtime`, supplies the native file picker, and
+- `src/desktop.rs` — starts the rotating diagnostic log, starts `nearo-runtime`, supplies the native file picker, and
   republishes state snapshots as `nearo://state` events. `NEARO_DATA_DIR` and
   `NEARO_DOWNLOAD_DIR` override the directories, so two instances can run side by side.
 - `tauri.conf.json` — product name, version, window, CSP, bundle targets
@@ -63,6 +63,11 @@ Key modules:
 - `Info.plist` — macOS usage descriptions: Local Network, the `_nearo._udp` Bonjour
   service, and the camera used by the QR scanner
 - `gen/android/` — generated Android project
+
+## Diagnostics
+
+`docs/DIAGNOSTICS.md` — where the log lives, how to raise its level, and the rule for
+what may never be written to it. Read it before adding a `tracing` call.
 
 ## Tests
 

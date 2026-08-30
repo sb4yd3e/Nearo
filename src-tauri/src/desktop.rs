@@ -1,16 +1,57 @@
 //! Desktop wiring: start the real runtime and expose it through the bridge trait.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use nearo_bridge::{BridgeError, NearoBridge, Platform};
 use nearo_runtime::{FilePicker, NearoRuntime, RuntimeConfig};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
+use tracing::info;
+use tracing_subscriber::{EnvFilter, fmt::time::UtcTime};
 
 /// Overrides so two instances can run side by side during LAN testing.
 const DATA_DIR_ENV: &str = "NEARO_DATA_DIR";
 const DOWNLOAD_DIR_ENV: &str = "NEARO_DOWNLOAD_DIR";
+/// Raise with `NEARO_LOG=debug` when reproducing a problem.
+const LOG_FILTER_ENV: &str = "NEARO_LOG";
+const LOG_DIRECTORY: &str = "logs";
+/// Kept small: these exist to explain a failure, not to profile the app.
+const LOG_FILES_KEPT: usize = 5;
+
+/// Starts the rotating diagnostic log and returns its worker guard.
+///
+/// Dropping the guard stops the writer, so the caller must hold it for the life of
+/// the process. See `docs/DIAGNOSTICS.md` for what may and may not be logged: no
+/// file names, addresses, keys, or pairing payloads ever reach this file.
+fn start_logging(data_directory: &Path) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let directory = data_directory.join(LOG_DIRECTORY);
+    std::fs::create_dir_all(&directory).ok()?;
+    let appender = tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("nearo")
+        .filename_suffix("log")
+        .max_log_files(LOG_FILES_KEPT)
+        .build(&directory)
+        .ok()?;
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+
+    let filter = EnvFilter::try_from_env(LOG_FILTER_ENV).unwrap_or_else(|_| {
+        EnvFilter::new("nearo_runtime=info,nearo_transport=warn,nearo_app_lib=info")
+    });
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_timer(UtcTime::rfc_3339())
+        .with_ansi(false)
+        .with_target(true)
+        .with_writer(writer)
+        .try_init()
+        .ok()?;
+    Some(guard)
+}
 
 struct NativeFilePicker {
     app: AppHandle,
@@ -48,7 +89,7 @@ fn directory_from_env(key: &str) -> Option<PathBuf> {
 }
 
 /// Starts the runtime and streams its state to the webview.
-pub fn start(app: &AppHandle) -> Result<Arc<dyn NearoBridge>, String> {
+pub fn start(app: &AppHandle) -> Result<(Arc<dyn NearoBridge>, LogGuard), String> {
     let data_directory = directory_from_env(DATA_DIR_ENV)
         .or_else(|| app.path().app_data_dir().ok())
         .ok_or_else(|| "หาโฟลเดอร์ข้อมูลของแอปไม่พบ".to_owned())?;
@@ -62,6 +103,9 @@ pub fn start(app: &AppHandle) -> Result<Arc<dyn NearoBridge>, String> {
         .unwrap_or_else(|| data_directory.join("Received"));
     std::fs::create_dir_all(&download_directory)
         .map_err(|_| "สร้างโฟลเดอร์ปลายทางไม่สำเร็จ".to_owned())?;
+
+    let log_guard = start_logging(&data_directory);
+    info!(version = env!("CARGO_PKG_VERSION"), "Nearo starting");
 
     let picker = Arc::new(NativeFilePicker { app: app.clone() });
     let config = RuntimeConfig {
@@ -90,8 +134,11 @@ pub fn start(app: &AppHandle) -> Result<Arc<dyn NearoBridge>, String> {
         }
     });
 
-    Ok(runtime)
+    Ok((runtime, log_guard))
 }
+
+/// Held by the shell for the life of the process so the log writer keeps running.
+pub type LogGuard = Option<tracing_appender::non_blocking::WorkerGuard>;
 
 /// The name this machine already calls itself, so peers see something recognisable.
 fn default_device_name() -> String {
