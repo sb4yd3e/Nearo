@@ -3,7 +3,10 @@ import { resolve } from 'node:path';
 
 const root = resolve(import.meta.dirname, '..');
 const output = resolve(root, 'dist');
+// `_headers` is a Cloudflare Pages directive file; it is ignored by the Tauri
+// bundler and only has an effect on the web deploy.
 const assets = [
+  '_headers',
   'app.js',
   'icon.svg',
   'index.html',

@@ -112,26 +112,28 @@ impl OfferRate {
     /// Records an attempt and reports whether it stays inside the budget.
     fn admit(&mut self, identity_key: &str, trusted: bool) -> bool {
         let now = Instant::now();
-        let recent = |times: &mut Vec<Instant>| {
-            times.retain(|at| now.duration_since(*at) < OFFER_RATE_WINDOW);
-        };
+        let in_window = |at: &Instant| now.saturating_duration_since(*at) < OFFER_RATE_WINDOW;
+
+        // Age out every peer, not just this one, then drop the ones left empty.
+        // Pruning only the current key would leave stale entries in the map forever.
+        self.per_peer.retain(|_, times| {
+            times.retain(in_window);
+            !times.is_empty()
+        });
+        self.unknown.retain(in_window);
 
         if trusted {
             let times = self.per_peer.entry(identity_key.to_owned()).or_default();
-            recent(times);
             if times.len() >= MAX_OFFERS_PER_PEER {
                 return false;
             }
             times.push(now);
         } else {
-            recent(&mut self.unknown);
             if self.unknown.len() >= MAX_OFFERS_FROM_UNKNOWN {
                 return false;
             }
             self.unknown.push(now);
         }
-        // Forget peers that have gone quiet so the map cannot grow unbounded.
-        self.per_peer.retain(|_, times| !times.is_empty());
         true
     }
 }
@@ -1326,6 +1328,29 @@ mod tests {
         assert!(!rate.admit(&key, true), "the budget must run out");
         // A different device has its own budget.
         assert!(rate.admit(&"bb".repeat(32), true));
+    }
+
+    #[test]
+    fn quiet_peers_are_forgotten_instead_of_accumulating() {
+        let mut rate = OfferRate::default();
+
+        for peer in 0..50 {
+            assert!(rate.admit(&format!("{peer:064}"), true));
+        }
+        assert_eq!(rate.per_peer.len(), 50);
+
+        // Age every recorded attempt out of the window.
+        for times in rate.per_peer.values_mut() {
+            for at in times.iter_mut() {
+                *at -= OFFER_RATE_WINDOW * 2;
+            }
+        }
+        assert!(rate.admit(&"ff".repeat(32), true));
+        assert_eq!(
+            rate.per_peer.len(),
+            1,
+            "only the peer that just offered should remain"
+        );
     }
 
     #[test]

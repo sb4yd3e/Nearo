@@ -332,14 +332,22 @@ function showError(error) {
   showToast(message);
 }
 
+function releaseHandles(fileIds) {
+  if (!fileIds.length || typeof bridgeApi?.releaseFiles !== 'function') return;
+  bridgeCall('releaseFiles', { fileIds }).catch(() => {});
+}
+
 async function choose(method) {
   try {
     const result = await bridgeCall(method);
     const files = Array.isArray(result) ? result : result?.files;
     if (!Array.isArray(files)) throw new Error('Native file picker returned an invalid result');
     if (!files.length) return;
+    // A new selection replaces the old one, so give its native handles back.
+    const replaced = selectedFiles.map((file) => file.id);
     selectedFiles = files.slice(0, 4000).map(normalizeFile);
     renderFiles();
+    releaseHandles(replaced);
   } catch (error) { showError(error); }
 }
 
@@ -350,7 +358,7 @@ $('#clearFilesButton').addEventListener('click', async () => {
   const fileIds = selectedFiles.map((file) => file.id);
   selectedFiles = [];
   renderFiles();
-  if (fileIds.length && typeof bridgeApi?.releaseFiles === 'function') bridgeCall('releaseFiles', { fileIds }).catch(showError);
+  releaseHandles(fileIds);
 });
 
 $('#refreshButton').addEventListener('click', async (event) => {

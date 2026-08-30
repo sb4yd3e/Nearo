@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "deploy:web": "npm run build:ui && npx --yes wrangler@4 pages deploy dist --project-name nearo --branch main"
   },
   "devDependencies": {
     "@tauri-apps/cli": "2.11.4"
