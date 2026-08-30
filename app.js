@@ -414,19 +414,16 @@ async function startQrScanner() {
 }
 
 function showPairDialog() {
-  openModal(`<div class="modal-heading"><h2 id="modalTitle">เชื่อมต่ออุปกรณ์</h2><p>สแกน QR ของเครื่องผู้รับ หรือวางลิงก์จับคู่ที่คัดลอกมา</p></div><div class="scan-area"><video id="cameraPreview" class="camera-preview" playsinline muted tabindex="0"></video><button class="secondary-button" id="startScanner" type="button">${icons.camera} เปิดกล้องสแกน QR</button><p class="scan-status" id="scanStatus" aria-live="polite">Nearo จะขอสิทธิ์กล้องเมื่อกดปุ่มเท่านั้น</p></div><div class="divider">หรือวางลิงก์จับคู่</div><form class="manual-form" id="manualPairForm"><input class="field-input" id="remoteCode" name="pairing-code" maxlength="131072" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="วางลิงก์ nearo://pair/v1/…" aria-label="ลิงก์จับคู่" /><button class="primary-button" type="submit">เชื่อมต่อ</button></form>`);
+  openModal(`<div class="modal-heading"><h2 id="modalTitle">เชื่อมต่ออุปกรณ์</h2><p>สแกน QR ของเครื่องผู้รับ หรือวางลิงก์จับคู่ที่คัดลอกมา</p></div><div class="scan-area"><video id="cameraPreview" class="camera-preview" playsinline muted tabindex="0"></video><button class="secondary-button" id="startScanner" type="button">${icons.camera} เปิดกล้องสแกน QR</button><p class="scan-status" id="scanStatus" aria-live="polite">Nearo จะขอสิทธิ์กล้องเมื่อกดปุ่มเท่านั้น</p></div><div class="divider">หรือวางลิงก์จับคู่</div><form class="manual-form" id="manualPairForm"><input class="field-input" id="pairingLink" name="pairing-link" maxlength="131072" inputmode="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="วางลิงก์ nearo://pair/v1/…" aria-label="ลิงก์จับคู่" /><button class="primary-button" type="submit">เชื่อมต่อ</button></form>`);
   $('#startScanner').addEventListener('click', startQrScanner);
   $('#manualPairForm').addEventListener('submit', async (event) => {
     event.preventDefault();
-    // A pairing link is base64url and case sensitive; only the short code is uppercased.
-    const entered = $('#remoteCode').value.trim();
-    const request = validPairingPayload(entered)
-      ? { payload: entered }
-      : /^[A-Z0-9_-]{6,32}$/.test(entered.toUpperCase()) ? { code: entered.toUpperCase() } : null;
-    if (!request) { showToast('ลิงก์จับคู่ไม่ถูกต้อง'); $('#remoteCode').focus(); return; }
+    const entered = $('#pairingLink').value.trim();
+    // Only the link works without a rendezvous service, so only the link is offered.
+    if (!validPairingPayload(entered)) { showToast('ต้องเป็นลิงก์ที่ขึ้นต้นด้วย nearo://pair/v1/'); $('#pairingLink').focus(); return; }
     const submit = event.submitter;
     submit.disabled = true;
-    try { await pairWith(request); }
+    try { await pairWith({ payload: entered }); }
     catch (error) { submit.disabled = false; showError(error); }
   });
 }
@@ -524,4 +521,10 @@ addEventListener('popstate', () => setMode(new URL(location.href).searchParams.g
 render();
 initialize();
 
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js?v=8', { updateViaCache: 'none' }).catch(() => {});
+// The service worker exists for the browser preview. Inside the native shell it
+// would sit between the app and its own bundled assets, so keep it out — and
+// remove one that a previous build installed.
+if ('serviceWorker' in navigator) {
+  if (bridgeApi) navigator.serviceWorker.getRegistrations().then((registrations) => registrations.forEach((registration) => registration.unregister())).catch(() => {});
+  else if (location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js?v=8', { updateViaCache: 'none' }).catch(() => {});
+}

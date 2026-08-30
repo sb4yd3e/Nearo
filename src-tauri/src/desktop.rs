@@ -93,16 +93,70 @@ pub fn start(app: &AppHandle) -> Result<Arc<dyn NearoBridge>, String> {
     Ok(runtime)
 }
 
+/// The name this machine already calls itself, so peers see something recognisable.
 fn default_device_name() -> String {
-    hostname()
-        .filter(|name| !name.trim().is_empty())
+    machine_name()
+        .map(|name| name.trim().chars().take(64).collect::<String>())
+        .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Nearo".to_owned())
 }
 
-fn hostname() -> Option<String> {
-    // Avoids a dependency for one string; every desktop target sets one of these.
-    ["HOSTNAME", "COMPUTERNAME", "NAME"]
-        .into_iter()
-        .find_map(|key| std::env::var(key).ok())
+/// macOS keeps the friendly name people actually set in System Settings out of the
+/// environment; a GUI launch has no HOSTNAME at all, so ask the system for it.
+#[cfg(target_os = "macos")]
+fn machine_name() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+#[cfg(windows)]
+fn machine_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn machine_name() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
         .map(|name| name.trim_end_matches(".local").to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_device_name_is_usable_as_a_setting() {
+        let name = default_device_name();
+
+        assert!(!name.is_empty());
+        assert_eq!(name, name.trim());
+        assert!(name.chars().count() <= 64);
+    }
+
+    /// Regression: every macOS device advertised itself as "Nearo" because a GUI
+    /// launch has no HOSTNAME and the code only read environment variables.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_uses_the_name_set_in_system_settings() {
+        let expected = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .expect("scutil runs on macOS");
+        let expected = String::from_utf8(expected.stdout).expect("utf-8 name");
+        let expected: String = expected.trim().chars().take(64).collect();
+
+        assert_eq!(default_device_name(), expected);
+        assert_ne!(
+            default_device_name(),
+            "Nearo",
+            "the fallback must not be reached"
+        );
+    }
 }

@@ -10,6 +10,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 use nearo_protocol::{FileManifest, ManifestError, TransferManifest, verify_file};
@@ -350,6 +351,72 @@ fn state_matches(state_path: &Path, header: &str) -> bool {
     file.read_exact(&mut prefix).is_ok() && prefix == header.as_bytes()
 }
 
+/// Deletes staging left by transfers that were abandoned rather than resumed.
+///
+/// A cancelled transfer deliberately keeps its `.part` file so the next attempt can
+/// resume from the committed-chunk bitmap, and that file is as large as the whole
+/// transfer. Nothing else ever removes it, so a receiver that cancels and never
+/// retries would keep the space forever. Call this at startup, when no transfer of
+/// this session can own any of the files.
+///
+/// Returns how many staging pairs were removed.
+pub fn sweep_abandoned_staging(root: &Path, older_than: Duration) -> usize {
+    let Some(cutoff) = SystemTime::now().checked_sub(older_than) else {
+        return 0;
+    };
+    sweep_directory(root, cutoff, 0)
+}
+
+/// Bounded so a symlinked or pathological tree cannot spin the sweep forever.
+const MAX_SWEEP_DEPTH: u32 = 8;
+
+fn sweep_directory(directory: &Path, cutoff: SystemTime, depth: u32) -> usize {
+    if depth > MAX_SWEEP_DEPTH {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut removed = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            removed += sweep_directory(&path, cutoff, depth + 1);
+            continue;
+        }
+        if !path.as_os_str().to_string_lossy().ends_with(STATE_SUFFIX) {
+            continue;
+        }
+        // The sidecar is rewritten on every committed chunk, so its modification
+        // time is when the transfer last made progress.
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if !stale {
+            continue;
+        }
+        let final_path = strip_suffix(&path, STATE_SUFFIX);
+        let _ = fs::remove_file(with_suffix(&final_path, PART_SUFFIX));
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn strip_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    PathBuf::from(text.strip_suffix(suffix).unwrap_or(&text).to_string())
+}
+
 fn state_header(manifest: &FileManifest) -> String {
     format!(
         "{}:{}:{}\n",
@@ -675,6 +742,38 @@ mod tests {
             published[0].file_name().and_then(|name| name.to_str()),
             Some("resume-name.bin"),
             "resuming must not create a second variant"
+        );
+    }
+
+    #[test]
+    fn the_sweep_removes_abandoned_staging_but_keeps_recent_work() {
+        let root = tempfile::tempdir().expect("root");
+        let nested = root.path().join("photos");
+        fs::create_dir_all(&nested).expect("subdirectory");
+
+        for base in [root.path().join("old.bin"), nested.join("also-old.bin")] {
+            fs::write(with_suffix(&base, PART_SUFFIX), b"partial").expect("part");
+            fs::write(with_suffix(&base, STATE_SUFFIX), b"state").expect("state");
+        }
+        let fresh = root.path().join("fresh.bin");
+        fs::write(with_suffix(&fresh, PART_SUFFIX), b"partial").expect("part");
+        fs::write(with_suffix(&fresh, STATE_SUFFIX), b"state").expect("state");
+        let keeper = root.path().join("finished.bin");
+        fs::write(&keeper, b"a published file").expect("published");
+
+        // Everything was written now, so nothing is older than an hour.
+        assert_eq!(
+            sweep_abandoned_staging(root.path(), Duration::from_secs(3600)),
+            0
+        );
+        // With a zero cutoff every staging pair counts as abandoned.
+        assert_eq!(sweep_abandoned_staging(root.path(), Duration::ZERO), 3);
+
+        assert!(!with_suffix(&fresh, PART_SUFFIX).exists());
+        assert!(!with_suffix(&fresh, STATE_SUFFIX).exists());
+        assert!(
+            keeper.exists(),
+            "a published file must never be touched by the sweep"
         );
     }
 

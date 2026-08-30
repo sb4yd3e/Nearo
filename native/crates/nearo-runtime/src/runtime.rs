@@ -19,6 +19,7 @@ use nearo_bridge::{
     RuntimeState, SelectedFile, SendFilesRequest, TransferIdRequest, TransferState, TransferStatus,
     UpdateSettingsRequest, validate_opaque_id,
 };
+use nearo_core::sweep_abandoned_staging;
 use nearo_protocol::{
     CHUNK_SIZE_DEFAULT, DeviceDescriptor, DeviceIdentity, FileManifest, TransferManifest,
     TransferRoute, build_file_manifest, decode_pairing_payload, default_identity_path,
@@ -54,6 +55,15 @@ const MAX_TRACKED_FILES: usize = 2_000;
 /// ponytail: a peer that connects and stays silent occupies a slot for the idle
 /// timeout. Add per-address rate limiting if that ever matters outside a LAN.
 const MAX_INBOUND_CONNECTIONS: usize = 8;
+/// Staging older than this belongs to a transfer nobody resumed.
+const ABANDONED_STAGING_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Sliding window for the offer limits below.
+const OFFER_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Offers accepted from one already-trusted device inside the window.
+const MAX_OFFERS_PER_PEER: usize = 6;
+/// Offers accepted from devices this one has never confirmed, across all of them.
+/// Only the pairing window admits these at all, so the budget is deliberately small.
+const MAX_OFFERS_FROM_UNKNOWN: usize = 3;
 
 /// Everything the platform shell must supply.
 pub struct RuntimeConfig {
@@ -80,6 +90,43 @@ struct PickedFile {
 struct PendingOffer {
     id: String,
     decision: oneshot::Sender<bool>,
+}
+
+/// Sliding-window counters that keep a peer from flooding the offer prompt.
+#[derive(Default)]
+struct OfferRate {
+    /// Offer times per trusted device key.
+    per_peer: HashMap<String, Vec<Instant>>,
+    /// Offer times from devices that were not yet confirmed.
+    unknown: Vec<Instant>,
+}
+
+impl OfferRate {
+    /// Records an attempt and reports whether it stays inside the budget.
+    fn admit(&mut self, identity_key: &str, trusted: bool) -> bool {
+        let now = Instant::now();
+        let recent = |times: &mut Vec<Instant>| {
+            times.retain(|at| now.duration_since(*at) < OFFER_RATE_WINDOW);
+        };
+
+        if trusted {
+            let times = self.per_peer.entry(identity_key.to_owned()).or_default();
+            recent(times);
+            if times.len() >= MAX_OFFERS_PER_PEER {
+                return false;
+            }
+            times.push(now);
+        } else {
+            recent(&mut self.unknown);
+            if self.unknown.len() >= MAX_OFFERS_FROM_UNKNOWN {
+                return false;
+            }
+            self.unknown.push(now);
+        }
+        // Forget peers that have gone quiet so the map cannot grow unbounded.
+        self.per_peer.retain(|_, times| !times.is_empty());
+        true
+    }
 }
 
 /// The transfer currently occupying the single transfer slot.
@@ -115,6 +162,7 @@ struct Shared {
     files: Mutex<HashMap<String, PickedFile>>,
     model: Mutex<StateModel>,
     pending_offer: Mutex<Option<PendingOffer>>,
+    offer_rate: Mutex<OfferRate>,
     active_transfer: Mutex<Option<ActiveTransfer>>,
     updates: broadcast::Sender<NearoState>,
 }
@@ -172,6 +220,7 @@ impl NearoRuntime {
             files: Mutex::default(),
             model: Mutex::default(),
             pending_offer: Mutex::default(),
+            offer_rate: Mutex::default(),
             active_transfer: Mutex::default(),
             updates,
         });
@@ -187,6 +236,13 @@ impl NearoRuntime {
         if presence.is_none() {
             lock(&shared.model).discovery_unavailable = true;
         }
+
+        // Reclaim space from transfers that were cancelled and never resumed. Safe
+        // here because no transfer of this session can own any staging file yet.
+        let sweep_root = shared.download_directory.clone();
+        tokio::task::spawn_blocking(move || {
+            sweep_abandoned_staging(&sweep_root, ABANDONED_STAGING_AGE);
+        });
 
         let accept_shared = Arc::clone(&shared);
         let accept_listener = Arc::clone(&listener);
@@ -582,6 +638,11 @@ async fn decide_incoming_offer(
     };
 
     let already_trusted = lock(&shared.trust).trusts_key(&manifest.sender.identity_key);
+    // Rate limit before the prompt: a peer that can offer can otherwise spam the
+    // screen, and an unknown one only gets a handful of tries at the open window.
+    if !lock(&shared.offer_rate).admit(&manifest.sender.identity_key, already_trusted) {
+        return None;
+    }
     // An unknown device is always shown to the user, whatever the setting says.
     if already_trusted && !lock(&shared.settings).require_acceptance {
         return begin(shared).then_some(accepted_file_ids);
@@ -1018,4 +1079,40 @@ fn send_failure_message(error: &nearo_transport::TransferError) -> String {
 #[must_use]
 pub fn peer_verification_code(identity_key: &str, certificate_sha256: &str) -> String {
     verification_code(identity_key, certificate_sha256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trusted_peer_gets_a_budget_of_offers_per_window() {
+        let mut rate = OfferRate::default();
+        let key = "aa".repeat(32);
+
+        for attempt in 0..MAX_OFFERS_PER_PEER {
+            assert!(rate.admit(&key, true), "attempt {attempt} must be admitted");
+        }
+        assert!(!rate.admit(&key, true), "the budget must run out");
+        // A different device has its own budget.
+        assert!(rate.admit(&"bb".repeat(32), true));
+    }
+
+    #[test]
+    fn unknown_devices_share_one_small_budget() {
+        let mut rate = OfferRate::default();
+
+        for attempt in 0..MAX_OFFERS_FROM_UNKNOWN {
+            assert!(
+                rate.admit(&format!("{attempt:064}"), false),
+                "attempt {attempt} must be admitted"
+            );
+        }
+        assert!(
+            !rate.admit(&"cc".repeat(32), false),
+            "a fresh key must not reset the shared unknown budget"
+        );
+        // Trusted peers are unaffected by the unknown budget.
+        assert!(rate.admit(&"dd".repeat(32), true));
+    }
 }
